@@ -95,6 +95,7 @@ DEFAULT_STATE_PATH = Path.home() / ".hermes" / "alphadesk-command.state.json"
 DEFAULT_SCHEDULE_PATH = Path.home() / ".hermes" / "alphadesk-command.schedules.json"
 DEFAULT_SCHEDULE_OUTBOX_PATH = Path.home() / ".hermes" / "alphadesk-command.schedule-outbox.jsonl"
 PDF_MEDIA_RE = re.compile(r"MEDIA:/\S+?\.pdf\b", re.I)
+LONG_REPLY_PDF_THRESHOLD = int(os.environ.get("ALPHADESK_LONG_REPLY_PDF_THRESHOLD", "1500"))
 logger = logging.getLogger(__name__)
 _scheduler = None
 _scheduler_jobs_loaded: set[str] = set()
@@ -774,35 +775,115 @@ def _alphadesk_pre_llm_context(classification: dict) -> str:
     )
 
 
+def _cjk_text_length(value: str) -> int:
+    return len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", str(value or "")))
+
+
+def _should_render_long_reply_pdf(response_text: str) -> bool:
+    text = str(response_text or "").strip()
+    if not text or PDF_MEDIA_RE.search(text):
+        return False
+    return _cjk_text_length(text) > LONG_REPLY_PDF_THRESHOLD
+
+
+def _html_paragraphs_from_lines(lines: list[str]) -> str:
+    blocks: list[str] = []
+    list_items: list[str] = []
+
+    def flush_list() -> None:
+        if not list_items:
+            return
+        blocks.append("<ul>" + "".join(list_items) + "</ul>")
+        list_items.clear()
+
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            flush_list()
+            continue
+        bullet = re.match(r"^(?:[-*•]\s+|\d+[.、]\s+)(.+)$", line)
+        if bullet:
+            item = html.escape(bullet.group(1).strip())
+            list_items.append(f'<li><span class="infer">要点</span> {item}</li>')
+            continue
+        flush_list()
+        blocks.append(f"<p>{html.escape(line)}</p>")
+    flush_list()
+    return "\n".join(blocks)
+
+
+def _structured_sections_from_text(response_text: str) -> list[tuple[str, list[str]]]:
+    sections: list[tuple[str, list[str]]] = []
+    current_title = "核心回答"
+    current_lines: list[str] = []
+    heading_re = re.compile(r"^(?:#{1,3}\s*)?(?:\d+[.、]\s*)?(.{2,40})$")
+    for raw in str(response_text or "").splitlines():
+        line = raw.strip()
+        is_heading = False
+        if line:
+            markdown_heading = raw.lstrip().startswith("#")
+            numbered_heading = bool(re.match(r"^\d+[.、]\s*\S.{0,36}$", line))
+            bold_heading = line.startswith("**") and line.endswith("**") and len(line) <= 44
+            colon_heading = line.endswith(("：", ":")) and len(line) <= 32
+            is_heading = markdown_heading or numbered_heading or bold_heading or colon_heading
+        if is_heading:
+            if current_lines:
+                sections.append((current_title, current_lines))
+                current_lines = []
+            match = heading_re.match(line.strip("#* ：:"))
+            current_title = (match.group(1) if match else line).strip(" *：:")
+            continue
+        current_lines.append(raw)
+    if current_lines:
+        sections.append((current_title, current_lines))
+    return sections or [("核心回答", [str(response_text or "").strip()])]
+
+
 def _plain_text_to_structured_html(response_text: str, title: str) -> str:
-    escaped = html.escape(str(response_text or "").strip()).replace("\n", "<br/>")
+    sections = _structured_sections_from_text(response_text)
+    cards: list[str] = []
+    for index, (section_title, lines) in enumerate(sections, start=1):
+        cards.append(
+            f"""
+  <h2>{index}. {html.escape(section_title or '核心回答')}</h2>
+  <div class="card">
+    <p><span class="source-tag source-high">Hermes</span><span class="source-tag">长回答 PDF</span></p>
+    {_html_paragraphs_from_lines(lines)}
+  </div>"""
+        )
     return f"""<!doctype html>
 <html>
-<head><meta charset="utf-8"><title>{html.escape(title)}</title></head>
+<head>
+<meta charset="utf-8">
+<title>{html.escape(title)}</title>
+<style>
+body {{ margin: 0; background: #f5f7fb; color: #172033; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+.container {{ max-width: 920px; margin: 0 auto; padding: 36px 40px; }}
+.header {{ border-bottom: 3px solid #2563eb; padding-bottom: 18px; margin-bottom: 22px; }}
+h1 {{ margin: 0 0 10px; font-size: 28px; line-height: 1.25; color: #0f172a; }}
+h2 {{ margin: 26px 0 10px; font-size: 18px; color: #1d4ed8; }}
+.meta {{ display: flex; flex-wrap: wrap; gap: 8px; color: #475569; font-size: 13px; }}
+.meta span, .source-tag {{ border: 1px solid #dbeafe; background: #eff6ff; border-radius: 999px; padding: 4px 9px; }}
+.source-high {{ background: #dcfce7; border-color: #bbf7d0; color: #166534; font-weight: 700; }}
+.card {{ background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px 18px; margin-bottom: 14px; box-shadow: 0 8px 22px rgba(15,23,42,.06); }}
+p {{ margin: 0 0 10px; line-height: 1.75; }}
+ul {{ margin: 8px 0 0; padding-left: 20px; }}
+li {{ margin: 5px 0; line-height: 1.7; }}
+.infer {{ color: #b45309; font-weight: 700; }}
+</style>
+</head>
 <body>
 <div class="container">
   <div class="header">
     <h1>{html.escape(title)}</h1>
     <div class="meta">
-      <span>生成方：Hermes / AlphaDesk</span>
+      <span>生成方：Hermes</span>
       <span>交付形式：PDF</span>
-      <span>说明：原始文字分析已转为文件版，便于阅读和保存</span>
+      <span>触发规则：中文回复超过 {LONG_REPLY_PDF_THRESHOLD} 字</span>
+      <span>说明：长文本已转为结构化文件版，便于阅读和保存</span>
     </div>
   </div>
-  <h2>一、Hermes 分析正文</h2>
-  <div class="card">
-    <p><span class="source-tag source-high">AlphaDesk</span><span class="source-tag">Hermes 分析</span></p>
-    <ul>
-      <li><span class="infer">分析</span> {escaped}</li>
-    </ul>
-  </div>
-  <h2>二、待核验与风险提示</h2>
-  <div class="card">
-    <p><span class="source-tag">AlphaDesk 风控</span></p>
-    <ul>
-      <li><span class="unverified">待核验</span> 若本报告未展示具体信源标签，说明本轮 Hermes 未按 AlphaDesk 证据模板输出，需复核证据采集日志。</li>
-    </ul>
-  </div>
+  {''.join(cards)}
 </div>
 </body>
 </html>
@@ -816,7 +897,8 @@ def _render_response_pdf(response_text: str, state: dict) -> str | None:
         logger.warning("alphadesk render script missing: %s", RENDER_SCRIPT)
         return None
     query = str(state.get("query") or "").strip()
-    title = f"AlphaDesk-{query or '三信源'}分析报告"
+    requested_title = str(state.get("title") or "").strip()
+    title = requested_title or f"AlphaDesk-{query or 'Hermes长回答'}分析报告"
     stamp = time.strftime("%Y%m%d-%H%M%S")
     input_path = REPORT_OUTPUT_DIR / f"{title}-{stamp}.html"
     output_path = REPORT_OUTPUT_DIR / f"{title}-{stamp}.pdf"
@@ -851,7 +933,7 @@ def _render_response_pdf(response_text: str, state: dict) -> str | None:
     if proc.returncode != 0 or not output_path.exists():
         logger.warning("alphadesk pdf render returned %s: %s", proc.returncode, proc.stdout[-500:])
         return None
-    return f"已生成 PDF 版报告，便于阅读和保存。\nMEDIA:{output_path}"
+    return f"已生成 PDF 版回答，便于阅读和保存。\nMEDIA:{output_path}"
 
 
 def _load_hermes_provider() -> dict:
@@ -1470,9 +1552,19 @@ def _transform_llm_output(**kwargs):
         return None
     session_id = str(kwargs.get("session_id") or "")
     state = _consume_session_intent(session_id)
+    response_text = str(kwargs.get("response_text") or "")
+    if not state and _should_render_long_reply_pdf(response_text):
+        state = {
+            "intent": "long_reply",
+            "days": 0,
+            "query": "",
+            "title": "Hermes 长回答",
+            "platform": platform,
+            "require_pdf": True,
+        }
     if not state:
         return None
-    return _render_response_pdf(str(kwargs.get("response_text") or ""), state)
+    return _render_response_pdf(response_text, state)
 
 
 async def _run_report(raw_args: str, *, title: str = "", objective: str = "") -> str:

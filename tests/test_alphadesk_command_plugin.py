@@ -313,6 +313,39 @@ class AlphaDeskCommandPluginTests(unittest.TestCase):
 
         self.assertIsNone(result)
 
+    def test_transform_llm_output_renders_long_chinese_reply_to_pdf(self) -> None:
+        long_text = "这是一段长回答" * 251
+        fake_pdf = Path(self.tmp.name) / "long-reply.pdf"
+
+        def fake_render(response_text: str, state: dict):
+            self.assertEqual(response_text, long_text)
+            self.assertEqual(state["intent"], "long_reply")
+            self.assertEqual(state["title"], "Hermes 长回答")
+            fake_pdf.write_bytes(b"%PDF-1.4")
+            return f"已生成 PDF 版回答，便于阅读和保存。\nMEDIA:{fake_pdf}"
+
+        with patch.object(self.plugin, "_render_response_pdf", side_effect=fake_render):
+            result = self.plugin._transform_llm_output(
+                platform="lightclawbot",
+                session_id="plain-session",
+                response_text=long_text,
+            )
+
+        self.assertEqual(result, f"已生成 PDF 版回答，便于阅读和保存。\nMEDIA:{fake_pdf}")
+
+    def test_transform_llm_output_keeps_short_chinese_reply_as_text(self) -> None:
+        short_text = "这是一段短回答" * 200
+
+        with patch.object(self.plugin, "_render_response_pdf") as render:
+            result = self.plugin._transform_llm_output(
+                platform="lightclawbot",
+                session_id="plain-session",
+                response_text=short_text,
+            )
+
+        self.assertIsNone(result)
+        render.assert_not_called()
+
     def test_extract_final_response_from_run_agent_stdout(self) -> None:
         stdout = "logs\n🎯 FINAL RESPONSE:\n------------------------------\n<html>ok</html>\n\n👋 Agent execution completed!"
 
