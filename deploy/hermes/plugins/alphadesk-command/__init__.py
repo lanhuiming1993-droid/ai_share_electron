@@ -807,9 +807,34 @@ def _html_paragraphs_from_lines(lines: list[str]) -> str:
             list_items.append(f'<li><span class="infer">要点</span> {item}</li>')
             continue
         flush_list()
-        blocks.append(f"<p>{html.escape(line)}</p>")
+        for chunk in _split_long_text(line, 260):
+            blocks.append(f"<p>{html.escape(chunk)}</p>")
     flush_list()
     return "\n".join(blocks)
+
+
+def _split_long_text(value: str, limit: int) -> list[str]:
+    text = str(value or "").strip()
+    if len(text) <= limit:
+        return [text] if text else []
+    chunks: list[str] = []
+    current = ""
+    for part in re.split(r"([。！？；;.!?])", text):
+        if not part:
+            continue
+        candidate = current + part
+        if len(candidate) <= limit:
+            current = candidate
+            continue
+        if current:
+            chunks.append(current)
+            current = part
+        while len(current) > limit:
+            chunks.append(current[:limit])
+            current = current[limit:]
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def _structured_sections_from_text(response_text: str) -> list[tuple[str, list[str]]]:
