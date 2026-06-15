@@ -52,6 +52,7 @@ SCHEDULE_TIME_RE = re.compile(
     r"(?:早上|上午)\s*(?P<morning_hour>\d{1,2})(?:\s*(?:点|:|：)\s*(?P<morning_minute>\d{1,2})?)?"
     r"|(?P<hour>\d{1,2})\s*(?:点|:|：)\s*(?P<minute>\d{1,2})?"
 )
+QUOTED_TITLE_RE = re.compile(r"[“\"](?P<title>[^”\"]{2,80})[”\"]")
 REPORT_REQUEST_RE = re.compile(r"采集近?(?P<days>\d{1,2})天(?:的)?数据.*生成(?:分析)?报告")
 REPORT_FALLBACK_RE = re.compile(r"(生成|输出|做|整理).{0,8}(信源|三信源|聚合).{0,8}(报告|PDF)", re.I)
 ANALYSIS_PREFIX_RE = re.compile(r"(?:帮我|请)?(?:分析一下|分析下|分析|研究一下|研究下|看看|看一下)(?P<query>[\w\u4e00-\u9fff·（）()\- ]{2,60})")
@@ -251,6 +252,12 @@ def _command_text_for_schedule(classification: dict) -> str:
         "--calendar-policy",
         _quote_command_arg(str(classification.get("calendar_policy") or "daily")),
     ]
+    title = str(classification.get("title") or "").strip()
+    objective = str(classification.get("objective") or "").strip()
+    if title:
+        parts.extend(["--title", _quote_command_arg(title)])
+    if objective:
+        parts.extend(["--objective", _quote_command_arg(objective)])
     query = str(classification.get("query") or "").strip()
     if query:
         parts.extend(["--query", _quote_command_arg(query)])
@@ -422,6 +429,35 @@ def _schedule_should_run_today(schedule: dict) -> tuple[bool, str]:
     return True, f"unknown_policy:{policy}"
 
 
+def _deliver_schedule_result(schedule: dict, content: str) -> tuple[str, str]:
+    platform = str(schedule.get("platform") or "").strip()
+    chat_id = str(schedule.get("chat_id") or "").strip()
+    if not platform or not chat_id:
+        return "skipped", "missing platform or chat_id"
+    job = {
+        "id": str(schedule.get("id") or "alphadesk-schedule"),
+        "name": str(schedule.get("title") or "AlphaDesk scheduled report"),
+        "deliver": "origin",
+        "origin": {
+            "platform": platform,
+            "chat_id": chat_id,
+        },
+    }
+    thread_id = str(schedule.get("thread_id") or "").strip()
+    if thread_id:
+        job["origin"]["thread_id"] = thread_id
+    try:
+        from cron.scheduler import _deliver_result
+
+        error = _deliver_result(job, content)
+    except Exception as exc:
+        logger.warning("alphadesk schedule delivery failed", exc_info=True)
+        return "failed", f"{type(exc).__name__}: {exc}"
+    if error:
+        return "failed", str(error)
+    return "sent", ""
+
+
 def _scheduled_report_job(schedule_id: str) -> None:
     state = _load_schedule_state()
     schedule = next(
@@ -455,27 +491,38 @@ def _scheduled_report_job(schedule_id: str) -> None:
         return
     days = int(schedule.get("days") or 30)
     query = str(schedule.get("query") or "").strip()
+    title = str(schedule.get("title") or "").strip()
+    objective = str(schedule.get("objective") or "").strip()
     raw_args = f"--days {days}"
     if query:
         raw_args += f" --query {_quote_command_arg(query)}"
     started_at = datetime.now(timezone.utc).isoformat()
     try:
-        result = asyncio.run(_run_report(raw_args))
+        result = asyncio.run(_run_report(raw_args, title=title, objective=objective))
         status = "completed" if "MEDIA:" in result else "completed_without_media"
     except Exception as exc:
         result = f"scheduled report failed: {type(exc).__name__}: {exc}"
         status = "failed"
         logger.warning("alphadesk scheduled report failed", exc_info=True, extra={"schedule_id": schedule_id})
     completed_at = datetime.now(timezone.utc).isoformat()
+    delivery_status, delivery_error = (
+        _deliver_schedule_result(schedule, result)
+        if status in {"completed", "completed_without_media"}
+        else ("skipped", "report generation failed")
+    )
     outbox_item = {
         "schedule_id": schedule_id,
         "status": status,
+        "delivery_status": delivery_status,
+        "delivery_error": delivery_error,
         "started_at": started_at,
         "completed_at": completed_at,
         "platform": schedule.get("platform") or "",
         "chat_id": schedule.get("chat_id") or "",
         "chat_type": schedule.get("chat_type") or "",
         "user_id": schedule.get("user_id") or "",
+        "title": title,
+        "objective": objective,
         "calendar_reason": calendar_reason,
         "result": result,
     }
@@ -484,6 +531,8 @@ def _scheduled_report_job(schedule_id: str) -> None:
         schedule_id,
         last_run_at=completed_at,
         last_status=status,
+        last_delivery_status=delivery_status,
+        last_delivery_error=delivery_error,
         last_result_preview=_preview_text(result, 240),
     )
 
@@ -1093,8 +1142,8 @@ Use the following framework as an analysis structure only. It is not a data sour
 """.strip()
 
 
-def _analysis_prompt(evidence_text: str, *, days: int, query: str) -> str:
-    title = f"AlphaDesk {query or '三信源'}近{days}天分析报告"
+def _analysis_prompt(evidence_text: str, *, days: int, query: str, title: str = "", objective: str = "") -> str:
+    report_title = title or f"AlphaDesk {query or '三信源'}近{days}天分析报告"
     evidence_body = _strip_embedded_report_requirements(evidence_text)
     growth_section = _growth_hunter_prompt_section(query)
     growth_requirement = (
@@ -1103,6 +1152,7 @@ def _analysis_prompt(evidence_text: str, *, days: int, query: str) -> str:
         else ""
     )
     growth_block = f"\n\n{growth_section}" if growth_section else ""
+    objective_requirement = f"\n13. 本次定时任务主题/目标：{objective or title}" if (objective or title) else ""
     return f"""
 你是 Hermes 行业分析师。请基于下面的 AlphaDesk 三信源证据包和 Hermes 自动补充的外部 Skill 证据，生成完整中文 HTML 报告。
 
@@ -1117,8 +1167,9 @@ def _analysis_prompt(evidence_text: str, *, days: int, query: str) -> str:
 8. 对于外部 Skill 证据，只要出现 result_status=ok_with_output，或 exit=0 且 output 非空，就必须摘取其中的关键事实；不得写成“未获得结果数据”。
 9. 如果证据不足，仍然输出 PDF 友好的“证据不足/待补采”报告，不要编造事实。
 10. 不要输出“尚未完成 HTML 文件保存”“尚未完成 PDF 渲染”“我无法生成文件”等过程说明；你只负责返回可渲染 HTML。
-11. 报告标题：{title}
+11. 报告标题：{report_title}
 {growth_requirement}
+{objective_requirement}
 
 证据包：
 {evidence_body}
@@ -1197,7 +1248,7 @@ async def _collect_cross_validation_evidence(query: str) -> str:
     return "\n".join(sections)
 
 
-async def _generate_html_with_hermes(evidence_text: str, *, days: int, query: str) -> tuple[int, str]:
+async def _generate_html_with_hermes(evidence_text: str, *, days: int, query: str, title: str = "", objective: str = "") -> tuple[int, str]:
     provider = _load_hermes_provider()
     if not provider:
         return 2, "Hermes provider config is missing"
@@ -1209,7 +1260,7 @@ async def _generate_html_with_hermes(evidence_text: str, *, days: int, query: st
         str(python_bin if python_bin.exists() else "python3"),
         str(run_agent),
         "--query",
-        _analysis_prompt(evidence_text, days=days, query=query),
+        _analysis_prompt(evidence_text, days=days, query=query, title=title, objective=objective),
         "--max_turns",
         "1",
         "--model",
@@ -1223,10 +1274,10 @@ async def _generate_html_with_hermes(evidence_text: str, *, days: int, query: st
     return code, _extract_final_response(stdout)
 
 
-async def _render_text_to_pdf(text: str, *, days: int, query: str, is_html: bool) -> str:
+async def _render_text_to_pdf(text: str, *, days: int, query: str, is_html: bool, title: str = "") -> str:
     if not RENDER_SCRIPT.exists():
         return f"AlphaDesk PDF render script is missing: {RENDER_SCRIPT}"
-    title = f"AlphaDesk-{query or '三信源'}近{days}天分析报告"
+    title = title or f"AlphaDesk-{query or '三信源'}近{days}天分析报告"
     stamp = time.strftime("%Y%m%d-%H%M%S")
     suffix = "html" if is_html else "md"
     input_path = REPORT_OUTPUT_DIR / f"{title}-{stamp}.{suffix}"
@@ -1282,7 +1333,7 @@ def _transform_llm_output(**kwargs):
     return _render_response_pdf(str(kwargs.get("response_text") or ""), state)
 
 
-async def _run_report(raw_args: str) -> str:
+async def _run_report(raw_args: str, *, title: str = "", objective: str = "") -> str:
     days, query = _extract_command_options(raw_args)
     collect_code, evidence = await _collect_evidence(days, query)
     if collect_code != 0 and not evidence.strip():
@@ -1290,10 +1341,16 @@ async def _run_report(raw_args: str) -> str:
     cross_validation = await _collect_cross_validation_evidence(query)
     call_list = _format_call_list(days=days, query=query, cross_validation=cross_validation)
     combined_evidence = evidence + ("\n\n" + cross_validation if cross_validation else "")
-    html_code, html_report = await _generate_html_with_hermes(combined_evidence, days=days, query=query)
+    html_code, html_report = await _generate_html_with_hermes(
+        combined_evidence,
+        days=days,
+        query=query,
+        title=title,
+        objective=objective,
+    )
     structured_html = _valid_structured_html(html_report) if html_code == 0 else None
     if structured_html:
-        rendered = await _render_text_to_pdf(structured_html, days=days, query=query, is_html=True)
+        rendered = await _render_text_to_pdf(structured_html, days=days, query=query, is_html=True, title=title)
         if "MEDIA:" in rendered:
             return _prepend_call_list(rendered, call_list)
         logger.warning("alphadesk analysis pdf render failed, falling back to evidence pdf: %s", rendered)
@@ -1304,7 +1361,7 @@ async def _run_report(raw_args: str) -> str:
         invalid_output=html_report if html_code == 0 else f"html_generation_exit={html_code}",
     )
     return _prepend_call_list(
-        await _render_text_to_pdf(fallback_html, days=days, query=query, is_html=True),
+        await _render_text_to_pdf(fallback_html, days=days, query=query, is_html=True, title=title),
         call_list,
     )
 
@@ -1321,6 +1378,8 @@ def _extract_schedule_command_options(raw_args: str) -> tuple[str, dict]:
         "day_of_week": "mon-fri",
         "calendar_policy": "daily",
         "schedule_id": "",
+        "title": "",
+        "objective": "",
         "platform": "",
         "chat_id": "",
         "chat_type": "",
@@ -1346,6 +1405,26 @@ def _extract_schedule_command_options(raw_args: str) -> tuple[str, dict]:
     options["hour"] = max(0, min(23, int(options["hour"])))
     options["minute"] = max(0, min(59, int(options["minute"])))
     return action, options
+
+
+def _extract_schedule_title(text: str) -> str:
+    for match in QUOTED_TITLE_RE.finditer(str(text or "")):
+        title = re.sub(r"\s+", " ", match.group("title")).strip(" ，。；;:：")
+        if not title:
+            continue
+        if _match_report_request(title) is not None:
+            continue
+        if any(word in title for word in ("采集", "生成报告", "数据")) and len(title) > 12:
+            continue
+        return title[:80]
+    compact = re.sub(r"\s+", "", str(text or ""))
+    if "今日复盘" in compact and "资讯聚合" in compact:
+        return "今日复盘+资讯聚合"
+    if "今日复盘" in compact:
+        return "今日复盘"
+    if "资讯聚合" in compact:
+        return "资讯聚合"
+    return ""
 
 
 def _classify_schedule_request(value: str, event=None) -> dict | None:
@@ -1378,11 +1457,14 @@ def _classify_schedule_request(value: str, event=None) -> dict | None:
             hour = parsed_hour
             minute = parsed_minute
     source = getattr(event, "source", None) if event is not None else None
+    title = _extract_schedule_title(text)
     return {
         "action": "create",
         "intent": "schedule_report",
         "days": days,
         "query": "",
+        "title": title,
+        "objective": title or _preview_text(text, 120),
         "hour": hour,
         "minute": minute,
         "timezone": os.environ.get("ALPHADESK_SCHEDULE_TIMEZONE", "Asia/Shanghai"),
@@ -1407,6 +1489,8 @@ def _create_schedule(options: dict) -> dict:
         "updated_at": created_at,
         "days": int(options.get("days") or 30),
         "query": str(options.get("query") or ""),
+        "title": str(options.get("title") or ""),
+        "objective": str(options.get("objective") or ""),
         "day_of_week": str(options.get("day_of_week") or "mon-fri"),
         "hour": int(options.get("hour") or 8),
         "minute": int(options.get("minute") or 0),
@@ -1466,7 +1550,7 @@ def _format_schedule_list() -> str:
             f"- {item.get('id')}: {item.get('status')} "
             f"{item.get('day_of_week')} {int(item.get('hour') or 0):02d}:{int(item.get('minute') or 0):02d} "
             f"{item.get('timezone')}; policy={item.get('calendar_policy') or 'daily'}; "
-            f"lookback={item.get('days')}d; chat={item.get('chat_id') or '-'}"
+            f"lookback={item.get('days')}d; title={item.get('title') or '-'}; chat={item.get('chat_id') or '-'}"
         )
     return "\n".join(lines)
 
@@ -1484,11 +1568,12 @@ async def _run_schedule(raw_args: str) -> str:
         return f"不支持的 AlphaDesk 定时任务动作：{action}。可用：create/list/delete。"
     item = _create_schedule(options)
     ready_note = "APScheduler 已启动。" if item.get("scheduler_ready") else f"但调度器未启动：{item.get('scheduler_message')}"
+    title_note = f"；标题：{item['title']}" if item.get("title") else ""
     return (
         "已创建 AlphaDesk 定时报告任务："
         f"{item['id']}；每 {item['day_of_week']} "
         f"{item['hour']:02d}:{item['minute']:02d} {item['timezone']} "
-        f"采集近 {item['days']} 天数据并生成报告；日历策略：{item['calendar_policy']}。{ready_note}"
+        f"采集近 {item['days']} 天数据并生成报告；日历策略：{item['calendar_policy']}{title_note}。{ready_note}"
     )
 
 

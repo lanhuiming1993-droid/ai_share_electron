@@ -393,12 +393,12 @@ output=卓胜微：第三届董事会第十八次会议决议公告
             self.assertEqual(query, "卓胜微")
             return 0, "evidence"
 
-        async def fake_generate(evidence: str, *, days: int, query: str):
+        async def fake_generate(evidence: str, *, days: int, query: str, title: str = "", objective: str = ""):
             self.assertIn("evidence", evidence)
             self.assertIn("# Hermes Cross-Validation Evidence", evidence)
             return 0, "<div class='container'><div class='card'><span class='source-tag'>AlphaDesk</span><ul><li><span class='fact'>事实</span> ok</li></ul></div></div>"
 
-        async def fake_render(text: str, *, days: int, query: str, is_html: bool):
+        async def fake_render(text: str, *, days: int, query: str, is_html: bool, title: str = ""):
             self.assertTrue(is_html)
             return "已生成 PDF 版报告，便于阅读和保存。\nMEDIA:/tmp/report.pdf"
 
@@ -445,10 +445,10 @@ Selected evidence:
         async def fake_collect(days: int, query: str):
             return 0, evidence
 
-        async def fake_generate(evidence_text: str, *, days: int, query: str):
+        async def fake_generate(evidence_text: str, *, days: int, query: str, title: str = "", objective: str = ""):
             return 0, "已加载并核对 AlphaDesk 报告生成规范，但尚未完成 HTML 文件保存与 PDF 渲染。"
 
-        async def fake_render(text: str, *, days: int, query: str, is_html: bool):
+        async def fake_render(text: str, *, days: int, query: str, is_html: bool, title: str = ""):
             self.assertTrue(is_html)
             self.assertIn('class="container"', text)
             self.assertIn('class="card"', text)
@@ -490,6 +490,20 @@ Selected evidence:
         self.assertIn("--calendar-policy china_workday", text)
         self.assertIn("--chat-id chat-1", text)
 
+    def test_rewrites_today_review_schedule_with_title_and_17_clock(self) -> None:
+        result = self.plugin._pre_gateway_dispatch(
+            make_event("每个工作日的17点都生成一份“今日复盘+资讯聚合”的分析报告给我")
+        )
+
+        self.assertIsInstance(result, dict)
+        text = result["text"]
+        self.assertTrue(text.startswith("/alphadesk-schedule create"))
+        self.assertIn("--days 1", text)
+        self.assertIn("--hour 17", text)
+        self.assertIn("--calendar-policy china_workday", text)
+        self.assertIn("--title", text)
+        self.assertIn("'今日复盘+资讯聚合'", text)
+
     def test_rewrites_schedule_list_and_delete_requests(self) -> None:
         list_result = self.plugin._pre_gateway_dispatch(make_event("查看定时任务列表"))
         delete_result = self.plugin._pre_gateway_dispatch(make_event("删除定时任务 abc123"))
@@ -502,7 +516,8 @@ Selected evidence:
             created = __import__("asyncio").run(
                 self.plugin._run_schedule(
                     "create --days 3 --hour 8 --minute 0 --day-of-week * "
-                    "--calendar-policy china_workday --platform weixin --chat-id chat-1"
+                    "--calendar-policy china_workday --title 今日复盘+资讯聚合 "
+                    "--objective 今日复盘+资讯聚合 --platform weixin --chat-id chat-1"
                 )
             )
 
@@ -511,6 +526,7 @@ Selected evidence:
             schedule = state["schedules"][0]
             self.assertEqual(schedule["days"], 3)
             self.assertEqual(schedule["calendar_policy"], "china_workday")
+            self.assertEqual(schedule["title"], "今日复盘+资讯聚合")
             self.assertEqual(schedule["chat_id"], "chat-1")
 
             listed = __import__("asyncio").run(self.plugin._run_schedule("list"))
@@ -531,6 +547,8 @@ Selected evidence:
                     "status": "active",
                     "days": 3,
                     "query": "",
+                    "title": "今日复盘+资讯聚合",
+                    "objective": "今日复盘+资讯聚合",
                     "timezone": "Asia/Shanghai",
                     "calendar_policy": "china_workday",
                     "platform": "weixin",
@@ -559,6 +577,8 @@ Selected evidence:
                     "status": "active",
                     "days": 3,
                     "query": "",
+                    "title": "今日复盘+资讯聚合",
+                    "objective": "今日复盘+资讯聚合",
                     "timezone": "Asia/Shanghai",
                     "calendar_policy": "china_workday",
                     "platform": "weixin",
@@ -568,20 +588,70 @@ Selected evidence:
         }
         self.schedule_path.write_text(json.dumps(state), encoding="utf-8")
 
-        async def fake_run_report(raw_args: str):
+        async def fake_run_report(raw_args: str, *, title: str = "", objective: str = ""):
             self.assertEqual(raw_args, "--days 3")
+            self.assertEqual(title, "今日复盘+资讯聚合")
             return "已生成 PDF 版报告。\nMEDIA:/tmp/report.pdf"
 
         with (
             patch.object(self.plugin, "_schedule_should_run_today", return_value=(True, "china_workday:2026-06-15")),
             patch.object(self.plugin, "_run_report", side_effect=fake_run_report),
+            patch.object(self.plugin, "_deliver_schedule_result", return_value=("sent", "")),
         ):
             self.plugin._scheduled_report_job("schedrun")
 
         outbox = json.loads(self.outbox_path.read_text(encoding="utf-8").splitlines()[0])
         self.assertEqual(outbox["status"], "completed")
+        self.assertEqual(outbox["delivery_status"], "sent")
         self.assertEqual(outbox["calendar_reason"], "china_workday:2026-06-15")
         self.assertIn("MEDIA:/tmp/report.pdf", outbox["result"])
+
+    def test_schedule_delivery_uses_hermes_cron_delivery(self) -> None:
+        captured = {}
+
+        def fake_deliver(job: dict, content: str):
+            captured["job"] = job
+            captured["content"] = content
+            return None
+
+        with patch.dict("sys.modules", {}):
+            pass
+
+        import types
+        import sys
+
+        cron_pkg = types.ModuleType("cron")
+        scheduler_mod = types.ModuleType("cron.scheduler")
+        scheduler_mod._deliver_result = fake_deliver
+        old_cron = sys.modules.get("cron")
+        old_scheduler = sys.modules.get("cron.scheduler")
+        sys.modules["cron"] = cron_pkg
+        sys.modules["cron.scheduler"] = scheduler_mod
+        try:
+            status, error = self.plugin._deliver_schedule_result(
+                {
+                    "id": "sched1",
+                    "title": "今日复盘+资讯聚合",
+                    "platform": "lightclawbot",
+                    "chat_id": "chat-1",
+                },
+                "已生成。\nMEDIA:/tmp/report.pdf",
+            )
+        finally:
+            if old_cron is None:
+                sys.modules.pop("cron", None)
+            else:
+                sys.modules["cron"] = old_cron
+            if old_scheduler is None:
+                sys.modules.pop("cron.scheduler", None)
+            else:
+                sys.modules["cron.scheduler"] = old_scheduler
+
+        self.assertEqual((status, error), ("sent", ""))
+        self.assertEqual(captured["job"]["deliver"], "origin")
+        self.assertEqual(captured["job"]["origin"]["platform"], "lightclawbot")
+        self.assertEqual(captured["job"]["origin"]["chat_id"], "chat-1")
+        self.assertIn("MEDIA:/tmp/report.pdf", captured["content"])
 
 
 if __name__ == "__main__":
