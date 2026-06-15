@@ -9,7 +9,7 @@ import re
 import shlex
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -48,6 +48,9 @@ REPORT_TODAY_RE = re.compile(r"(采集|生成|输出|整理).{0,20}(今天|今�
 SCHEDULE_HINT_RE = re.compile(r"(定时|计划任务|每天|每日|每个工作日|工作日|早上|上午|定期|周期)", re.I)
 SCHEDULE_LIST_RE = re.compile(r"(列出|查看|查询|看看|有哪些|列表).{0,12}(定时|计划任务|任务)", re.I)
 SCHEDULE_DELETE_RE = re.compile(r"(删除|取消|移除|停用|关闭).{0,12}(定时|计划任务|任务)(?:\s*(?P<id>[a-f0-9]{6,32}))?", re.I)
+SCHEDULE_HISTORY_RE = re.compile(r"(执行记录|运行记录|历史|记录).{0,12}(定时|计划任务|任务|报告)?(?:\s*(?P<id>[a-f0-9]{6,32}))?", re.I)
+SCHEDULE_REDELIVER_RE = re.compile(r"(重发|补发|重新发送).{0,12}(定时|计划任务|任务|报告)?(?:\s*(?P<id>[a-f0-9]{6,32}))?", re.I)
+SCHEDULE_RETRY_RE = re.compile(r"(重试|立即执行|重新生成|再跑一次).{0,12}(定时|计划任务|任务|报告)?(?:\s*(?P<id>[a-f0-9]{6,32}))?", re.I)
 SCHEDULE_TIME_RE = re.compile(
     r"(?:早上|上午)\s*(?P<morning_hour>\d{1,2})(?:\s*(?:点|:|：)\s*(?P<morning_minute>\d{1,2})?)?"
     r"|(?P<hour>\d{1,2})\s*(?:点|:|：)\s*(?P<minute>\d{1,2})?"
@@ -233,6 +236,15 @@ def _command_text_for_schedule(classification: dict) -> str:
     action = str(classification.get("action") or "create").strip().lower()
     if action in {"list", "status"}:
         return f"/{SCHEDULE_COMMAND} list"
+    if action in {"history", "runs", "records"}:
+        schedule_id = str(classification.get("schedule_id") or "").strip()
+        return f"/{SCHEDULE_COMMAND} history {schedule_id}".rstrip()
+    if action in {"redeliver", "resend"}:
+        schedule_id = str(classification.get("schedule_id") or "").strip()
+        return f"/{SCHEDULE_COMMAND} redeliver {schedule_id}".rstrip()
+    if action in {"retry", "run"}:
+        schedule_id = str(classification.get("schedule_id") or "").strip()
+        return f"/{SCHEDULE_COMMAND} retry {schedule_id}".rstrip()
     if action in {"delete", "remove", "cancel", "disable"}:
         schedule_id = str(classification.get("schedule_id") or "").strip()
         return f"/{SCHEDULE_COMMAND} delete {schedule_id}".rstrip()
@@ -295,6 +307,15 @@ def _source_attr(source, name: str) -> str:
 def _preview_text(value: str, limit: int = 160) -> str:
     compact = re.sub(r"\s+", " ", str(value or "")).strip()
     return compact[:limit]
+
+
+def _mask_chat_id(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return "-"
+    if len(raw) <= 8:
+        return raw[:2] + "***"
+    return f"{raw[:4]}...{raw[-4:]}"
 
 
 def _record_alphadesk_request(event, *, intent: str, days: int, query: str) -> None:
@@ -391,6 +412,51 @@ def _append_schedule_outbox(item: dict) -> None:
         logger.warning("alphadesk schedule outbox write failed", exc_info=True)
 
 
+def _find_schedule_by_prefix(state: dict, schedule_id: str) -> tuple[dict | None, str]:
+    schedule_id = str(schedule_id or "").strip()
+    if not schedule_id:
+        active = [
+            item for item in state.get("schedules") or []
+            if isinstance(item, dict) and item.get("status") == "active"
+        ]
+        if len(active) == 1:
+            return active[0], ""
+        return None, "请提供定时任务 ID。可先执行 /alphadesk-schedule list 查看。"
+    matches = [
+        item for item in state.get("schedules") or []
+        if isinstance(item, dict) and str(item.get("id") or "").startswith(schedule_id)
+    ]
+    if not matches:
+        return None, f"未找到定时任务：{schedule_id}"
+    if len(matches) > 1:
+        ids = ", ".join(str(item.get("id")) for item in matches)
+        return None, f"任务 ID 前缀不唯一，请提供更完整 ID：{ids}"
+    return matches[0], ""
+
+
+def _record_schedule_run(schedule_id: str, run_item: dict) -> None:
+    state = _load_schedule_state()
+    schedule, error = _find_schedule_by_prefix(state, schedule_id)
+    if not schedule:
+        logger.warning("alphadesk schedule run could not be recorded: %s", error)
+        return
+    runs = schedule.setdefault("runs", [])
+    if not isinstance(runs, list):
+        runs = []
+        schedule["runs"] = runs
+    runs.append(run_item)
+    del runs[:-20]
+    schedule["updated_at"] = datetime.now(timezone.utc).isoformat()
+    schedule["last_run_id"] = run_item.get("run_id", "")
+    schedule["last_run_at"] = run_item.get("completed_at") or run_item.get("started_at") or ""
+    schedule["last_status"] = run_item.get("status", "")
+    schedule["last_delivery_status"] = run_item.get("delivery_status", "")
+    schedule["last_delivery_error"] = run_item.get("delivery_error", "")
+    schedule["last_result_preview"] = _preview_text(run_item.get("result", ""), 240)
+    _save_schedule_state(state)
+    _append_schedule_outbox(run_item)
+
+
 def _update_schedule_after_run(schedule_id: str, **updates) -> None:
     state = _load_schedule_state()
     changed = False
@@ -412,9 +478,13 @@ def _local_schedule_date(schedule: dict):
 
 
 def _is_china_workday(day) -> bool:
-    from chinese_calendar import is_workday
+    try:
+        from chinese_calendar import is_workday
 
-    return bool(is_workday(day))
+        return bool(is_workday(day))
+    except Exception:
+        logger.debug("chinese_calendar unavailable; falling back to weekday calendar", exc_info=True)
+        return day.weekday() < 5
 
 
 def _schedule_should_run_today(schedule: dict) -> tuple[bool, str]:
@@ -427,6 +497,70 @@ def _schedule_should_run_today(schedule: dict) -> tuple[bool, str]:
             return True, f"china_workday:{day.isoformat()}"
         return False, f"not_china_workday:{day.isoformat()}"
     return True, f"unknown_policy:{policy}"
+
+
+def _day_of_week_matches(schedule: dict, candidate) -> bool:
+    raw = str(schedule.get("day_of_week") or "*").strip().lower()
+    if raw in {"", "*"}:
+        return True
+    names = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+    current = candidate.weekday()
+    allowed: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            start, end = [value.strip() for value in part.split("-", 1)]
+            if start in names and end in names:
+                start_index = names.index(start)
+                end_index = names.index(end)
+                if start_index <= end_index:
+                    allowed.update(range(start_index, end_index + 1))
+                else:
+                    allowed.update(range(start_index, 7))
+                    allowed.update(range(0, end_index + 1))
+            continue
+        if part in names:
+            allowed.add(names.index(part))
+            continue
+        if part.isdigit():
+            allowed.add(max(0, min(6, int(part))))
+    return current in allowed if allowed else True
+
+
+def _calendar_policy_matches(schedule: dict, candidate) -> bool:
+    policy = str(schedule.get("calendar_policy") or "daily").strip().lower()
+    if policy in {"", "daily", "none"}:
+        return True
+    if policy == "china_workday":
+        return _is_china_workday(candidate)
+    return True
+
+
+def _next_schedule_run_at(schedule: dict, now: datetime | None = None) -> str:
+    if schedule.get("status") != "active":
+        return "-"
+    timezone_name = str(schedule.get("timezone") or "Asia/Shanghai")
+    try:
+        tz = ZoneInfo(timezone_name)
+    except Exception:
+        tz = timezone.utc
+        timezone_name = "UTC"
+    base = (now or datetime.now(tz)).astimezone(tz)
+    hour = max(0, min(23, int(schedule.get("hour") or 0)))
+    minute = max(0, min(59, int(schedule.get("minute") or 0)))
+    for offset in range(371):
+        candidate_date = (base + timedelta(days=offset)).date()
+        candidate = datetime.combine(candidate_date, datetime.min.time(), tzinfo=tz).replace(hour=hour, minute=minute)
+        if candidate <= base:
+            continue
+        if not _day_of_week_matches(schedule, candidate_date):
+            continue
+        if not _calendar_policy_matches(schedule, candidate_date):
+            continue
+        return f"{candidate.strftime('%Y-%m-%d %H:%M')} {timezone_name}"
+    return "-"
 
 
 def _deliver_schedule_result(schedule: dict, content: str) -> tuple[str, str]:
@@ -458,20 +592,23 @@ def _deliver_schedule_result(schedule: dict, content: str) -> tuple[str, str]:
     return "sent", ""
 
 
-def _scheduled_report_job(schedule_id: str) -> None:
-    state = _load_schedule_state()
-    schedule = next(
-        (item for item in state.get("schedules") or [] if isinstance(item, dict) and item.get("id") == schedule_id),
-        None,
-    )
-    if not schedule or schedule.get("status") != "active":
-        return
+async def _run_schedule_once_async(schedule: dict, *, force: bool = False, run_kind: str = "scheduled") -> dict | None:
+    schedule_id = str(schedule.get("id") or "").strip()
+    if not schedule_id or schedule.get("status") != "active":
+        return None
     should_run, calendar_reason = _schedule_should_run_today(schedule)
+    if force and not should_run:
+        calendar_reason = f"forced:{calendar_reason}"
+        should_run = True
     if not should_run:
         completed_at = datetime.now(timezone.utc).isoformat()
-        outbox_item = {
+        run_item = {
+            "run_id": uuid4().hex[:12],
             "schedule_id": schedule_id,
+            "run_kind": run_kind,
             "status": "skipped",
+            "delivery_status": "skipped",
+            "delivery_error": "",
             "reason": calendar_reason,
             "started_at": completed_at,
             "completed_at": completed_at,
@@ -481,14 +618,8 @@ def _scheduled_report_job(schedule_id: str) -> None:
             "user_id": schedule.get("user_id") or "",
             "result": f"Skipped scheduled AlphaDesk report: {calendar_reason}",
         }
-        _append_schedule_outbox(outbox_item)
-        _update_schedule_after_run(
-            schedule_id,
-            last_run_at=completed_at,
-            last_status="skipped",
-            last_result_preview=calendar_reason,
-        )
-        return
+        _record_schedule_run(schedule_id, run_item)
+        return run_item
     days = int(schedule.get("days") or 30)
     query = str(schedule.get("query") or "").strip()
     title = str(schedule.get("title") or "").strip()
@@ -497,8 +628,9 @@ def _scheduled_report_job(schedule_id: str) -> None:
     if query:
         raw_args += f" --query {_quote_command_arg(query)}"
     started_at = datetime.now(timezone.utc).isoformat()
+    run_id = uuid4().hex[:12]
     try:
-        result = asyncio.run(_run_report(raw_args, title=title, objective=objective))
+        result = await _run_report(raw_args, title=title, objective=objective)
         status = "completed" if "MEDIA:" in result else "completed_without_media"
     except Exception as exc:
         result = f"scheduled report failed: {type(exc).__name__}: {exc}"
@@ -510,8 +642,10 @@ def _scheduled_report_job(schedule_id: str) -> None:
         if status in {"completed", "completed_without_media"}
         else ("skipped", "report generation failed")
     )
-    outbox_item = {
+    run_item = {
+        "run_id": run_id,
         "schedule_id": schedule_id,
+        "run_kind": run_kind,
         "status": status,
         "delivery_status": delivery_status,
         "delivery_error": delivery_error,
@@ -526,15 +660,23 @@ def _scheduled_report_job(schedule_id: str) -> None:
         "calendar_reason": calendar_reason,
         "result": result,
     }
-    _append_schedule_outbox(outbox_item)
-    _update_schedule_after_run(
-        schedule_id,
-        last_run_at=completed_at,
-        last_status=status,
-        last_delivery_status=delivery_status,
-        last_delivery_error=delivery_error,
-        last_result_preview=_preview_text(result, 240),
+    _record_schedule_run(schedule_id, run_item)
+    return run_item
+
+
+def _run_schedule_once(schedule: dict, *, force: bool = False, run_kind: str = "scheduled") -> dict | None:
+    return asyncio.run(_run_schedule_once_async(schedule, force=force, run_kind=run_kind))
+
+
+def _scheduled_report_job(schedule_id: str) -> None:
+    state = _load_schedule_state()
+    schedule = next(
+        (item for item in state.get("schedules") or [] if isinstance(item, dict) and item.get("id") == schedule_id),
+        None,
     )
+    if not schedule or schedule.get("status") != "active":
+        return
+    _run_schedule_once(schedule, force=False, run_kind="scheduled")
 
 
 def _ensure_scheduler_started() -> tuple[bool, str]:
@@ -1398,7 +1540,19 @@ def _extract_schedule_command_options(raw_args: str) -> tuple[str, dict]:
                 options[key] = value.strip()
             index += 2
             continue
-        if action in {"delete", "remove", "cancel", "disable"} and not options.get("schedule_id"):
+        if action in {
+            "delete",
+            "remove",
+            "cancel",
+            "disable",
+            "history",
+            "runs",
+            "records",
+            "redeliver",
+            "resend",
+            "retry",
+            "run",
+        } and not options.get("schedule_id"):
             options["schedule_id"] = token.strip()
         index += 1
     options["days"] = max(1, min(30, int(options["days"])))
@@ -1438,6 +1592,18 @@ def _classify_schedule_request(value: str, event=None) -> dict | None:
             "action": "delete",
             "schedule_id": str((id_match.group(0) if id_match else delete_match.group("id")) or "").strip(),
         }
+    for regex, action in (
+        (SCHEDULE_HISTORY_RE, "history"),
+        (SCHEDULE_REDELIVER_RE, "redeliver"),
+        (SCHEDULE_RETRY_RE, "retry"),
+    ):
+        match = regex.search(text)
+        if match:
+            id_match = re.search(r"\b[a-f0-9]{6,32}\b", text, re.I)
+            return {
+                "action": action,
+                "schedule_id": str((id_match.group(0) if id_match else match.group("id")) or "").strip(),
+            }
     if SCHEDULE_LIST_RE.search(text):
         return {"action": "list"}
     if not SCHEDULE_HINT_RE.search(text):
@@ -1539,6 +1705,104 @@ def _delete_schedule(schedule_id: str) -> tuple[bool, str]:
     return True, full_id
 
 
+def _format_run_history_lines(runs: list[dict]) -> list[str]:
+    lines: list[str] = []
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        completed_at = str(run.get("completed_at") or run.get("started_at") or "-")
+        result_preview = _preview_text(run.get("result", ""), 90) or "-"
+        delivery_error = _preview_text(run.get("delivery_error", ""), 70)
+        error_note = f"; error={delivery_error}" if delivery_error else ""
+        lines.append(
+            f"- {run.get('completed_at') or completed_at}: run={run.get('run_id') or '-'} "
+            f"schedule={run.get('schedule_id') or '-'} kind={run.get('run_kind') or 'scheduled'} "
+            f"status={run.get('status') or '-'} delivery={run.get('delivery_status') or '-'}"
+            f"{error_note}; result={result_preview}"
+        )
+    return lines
+
+
+def _format_schedule_history(schedule_id: str = "") -> str:
+    state = _load_schedule_state()
+    if schedule_id:
+        schedule, error = _find_schedule_by_prefix(state, schedule_id)
+        if not schedule:
+            return error
+        runs = list(schedule.get("runs") or [])[-10:]
+        if not runs:
+            return f"定时任务 {schedule.get('id')} 暂无执行记录。"
+        return "\n".join([f"AlphaDesk 定时任务执行记录：{schedule.get('id')}"] + _format_run_history_lines(runs))
+    all_runs: list[dict] = []
+    for schedule in state.get("schedules") or []:
+        if not isinstance(schedule, dict):
+            continue
+        for run in schedule.get("runs") or []:
+            if isinstance(run, dict):
+                all_runs.append(run)
+    all_runs.sort(key=lambda item: str(item.get("completed_at") or item.get("started_at") or ""), reverse=True)
+    recent = all_runs[:10]
+    if not recent:
+        return "暂无 AlphaDesk 定时任务执行记录。"
+    return "\n".join(["AlphaDesk 最近定时任务执行记录："] + _format_run_history_lines(recent))
+
+
+def _redeliver_schedule(schedule_id: str = "") -> str:
+    state = _load_schedule_state()
+    schedule, error = _find_schedule_by_prefix(state, schedule_id)
+    if not schedule:
+        return error
+    latest = None
+    for run in reversed(schedule.get("runs") or []):
+        if not isinstance(run, dict):
+            continue
+        if run.get("status") in {"completed", "completed_without_media"} and str(run.get("result") or "").strip():
+            latest = run
+            break
+    if latest is None:
+        return f"定时任务 {schedule.get('id')} 没有可重发的成功报告。"
+    started_at = datetime.now(timezone.utc).isoformat()
+    delivery_status, delivery_error = _deliver_schedule_result(schedule, str(latest.get("result") or ""))
+    completed_at = datetime.now(timezone.utc).isoformat()
+    run_item = {
+        "run_id": uuid4().hex[:12],
+        "schedule_id": schedule.get("id") or "",
+        "run_kind": "redeliver",
+        "source_run_id": latest.get("run_id") or "",
+        "status": "redelivered" if delivery_status == "sent" else "redeliver_failed",
+        "delivery_status": delivery_status,
+        "delivery_error": delivery_error,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "platform": schedule.get("platform") or "",
+        "chat_id": schedule.get("chat_id") or "",
+        "chat_type": schedule.get("chat_type") or "",
+        "user_id": schedule.get("user_id") or "",
+        "title": schedule.get("title") or "",
+        "result": latest.get("result") or "",
+    }
+    _record_schedule_run(str(schedule.get("id") or ""), run_item)
+    if delivery_status == "sent":
+        return f"已重发定时任务 {schedule.get('id')} 的最近报告，来源 run={latest.get('run_id') or '-'}。"
+    return f"重发失败：{delivery_error or delivery_status}"
+
+
+async def _retry_schedule(schedule_id: str = "") -> str:
+    state = _load_schedule_state()
+    schedule, error = _find_schedule_by_prefix(state, schedule_id)
+    if not schedule:
+        return error
+    run_item = await _run_schedule_once_async(schedule, force=True, run_kind="manual_retry")
+    if not run_item:
+        return f"定时任务 {schedule.get('id') or schedule_id} 当前不可执行。"
+    delivery_error = str(run_item.get("delivery_error") or "")
+    error_note = f"，投递错误：{delivery_error}" if delivery_error else ""
+    return (
+        f"已重试定时任务 {run_item.get('schedule_id')}：run={run_item.get('run_id')}，"
+        f"status={run_item.get('status')}，delivery={run_item.get('delivery_status')}{error_note}"
+    )
+
+
 def _format_schedule_list() -> str:
     state = _load_schedule_state()
     schedules = [item for item in state.get("schedules") or [] if isinstance(item, dict)]
@@ -1550,7 +1814,9 @@ def _format_schedule_list() -> str:
             f"- {item.get('id')}: {item.get('status')} "
             f"{item.get('day_of_week')} {int(item.get('hour') or 0):02d}:{int(item.get('minute') or 0):02d} "
             f"{item.get('timezone')}; policy={item.get('calendar_policy') or 'daily'}; "
-            f"lookback={item.get('days')}d; title={item.get('title') or '-'}; chat={item.get('chat_id') or '-'}"
+            f"next={_next_schedule_run_at(item)}; last={item.get('last_status') or '-'};"
+            f" delivery={item.get('last_delivery_status') or '-'}; lookback={item.get('days')}d; "
+            f"title={item.get('title') or '-'}; chat={_mask_chat_id(item.get('chat_id') or '')}"
         )
     return "\n".join(lines)
 
@@ -1561,11 +1827,17 @@ async def _run_schedule(raw_args: str) -> str:
         ok, message = _ensure_scheduler_started()
         suffix = "" if ok else f"\n调度器状态：{message}"
         return _format_schedule_list() + suffix
+    if action in {"history", "runs", "records"}:
+        return _format_schedule_history(str(options.get("schedule_id") or ""))
+    if action in {"redeliver", "resend"}:
+        return _redeliver_schedule(str(options.get("schedule_id") or ""))
+    if action in {"retry", "run"}:
+        return await _retry_schedule(str(options.get("schedule_id") or ""))
     if action in {"delete", "remove", "cancel", "disable"}:
         ok, message = _delete_schedule(str(options.get("schedule_id") or ""))
         return f"已删除 AlphaDesk 定时报告任务：{message}" if ok else message
     if action != "create":
-        return f"不支持的 AlphaDesk 定时任务动作：{action}。可用：create/list/delete。"
+        return f"不支持的 AlphaDesk 定时任务动作：{action}。可用：create/list/history/redeliver/retry/delete。"
     item = _create_schedule(options)
     ready_note = "APScheduler 已启动。" if item.get("scheduler_ready") else f"但调度器未启动：{item.get('scheduler_message')}"
     title_note = f"；标题：{item['title']}" if item.get("title") else ""

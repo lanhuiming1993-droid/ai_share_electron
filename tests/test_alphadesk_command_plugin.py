@@ -511,6 +511,15 @@ Selected evidence:
         self.assertEqual(list_result, {"action": "rewrite", "text": "/alphadesk-schedule list"})
         self.assertEqual(delete_result, {"action": "rewrite", "text": "/alphadesk-schedule delete abc123"})
 
+    def test_rewrites_schedule_history_redeliver_and_retry_requests(self) -> None:
+        history_result = self.plugin._pre_gateway_dispatch(make_event("查看定时任务执行记录 abc123"))
+        redeliver_result = self.plugin._pre_gateway_dispatch(make_event("重发最近定时报告 abc123"))
+        retry_result = self.plugin._pre_gateway_dispatch(make_event("立即执行定时任务 abc123"))
+
+        self.assertEqual(history_result, {"action": "rewrite", "text": "/alphadesk-schedule history abc123"})
+        self.assertEqual(redeliver_result, {"action": "rewrite", "text": "/alphadesk-schedule redeliver abc123"})
+        self.assertEqual(retry_result, {"action": "rewrite", "text": "/alphadesk-schedule retry abc123"})
+
     def test_schedule_create_list_and_delete_persist_state(self) -> None:
         with patch.object(self.plugin, "_ensure_scheduler_started", return_value=(True, "ok")):
             created = __import__("asyncio").run(
@@ -532,12 +541,28 @@ Selected evidence:
             listed = __import__("asyncio").run(self.plugin._run_schedule("list"))
             self.assertIn(schedule["id"], listed)
             self.assertIn("policy=china_workday", listed)
+            self.assertIn("next=", listed)
+            self.assertIn("chat=ch***", listed)
 
             deleted = __import__("asyncio").run(self.plugin._run_schedule(f"delete {schedule['id'][:6]}"))
             self.assertIn(schedule["id"], deleted)
 
         state = json.loads(self.schedule_path.read_text(encoding="utf-8"))
         self.assertEqual(state["schedules"][0]["status"], "deleted")
+
+    def test_schedule_list_includes_next_china_workday_run(self) -> None:
+        schedule = {
+            "id": "schednext",
+            "status": "active",
+            "day_of_week": "*",
+            "hour": 17,
+            "minute": 0,
+            "timezone": "Asia/Shanghai",
+            "calendar_policy": "china_workday",
+        }
+        now = self.plugin.datetime(2026, 6, 13, 12, 0, tzinfo=self.plugin.ZoneInfo("Asia/Shanghai"))
+        with patch.object(self.plugin, "_is_china_workday", side_effect=lambda day: day.isoformat() == "2026-06-15"):
+            self.assertEqual(self.plugin._next_schedule_run_at(schedule, now=now), "2026-06-15 17:00 Asia/Shanghai")
 
     def test_scheduled_report_skips_non_china_workday(self) -> None:
         state = {
@@ -568,6 +593,8 @@ Selected evidence:
         outbox = json.loads(self.outbox_path.read_text(encoding="utf-8").splitlines()[0])
         self.assertEqual(outbox["status"], "skipped")
         self.assertEqual(outbox["reason"], "not_china_workday:2026-06-15")
+        persisted = json.loads(self.schedule_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["schedules"][0]["runs"][0]["status"], "skipped")
 
     def test_scheduled_report_runs_on_china_workday(self) -> None:
         state = {
@@ -605,6 +632,119 @@ Selected evidence:
         self.assertEqual(outbox["delivery_status"], "sent")
         self.assertEqual(outbox["calendar_reason"], "china_workday:2026-06-15")
         self.assertIn("MEDIA:/tmp/report.pdf", outbox["result"])
+        persisted = json.loads(self.schedule_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["schedules"][0]["runs"][0]["delivery_status"], "sent")
+
+    def test_schedule_history_records_runs(self) -> None:
+        state = {
+            "schedules": [
+                {
+                    "id": "schedhist",
+                    "status": "active",
+                    "runs": [
+                        {
+                            "run_id": "run1",
+                            "schedule_id": "schedhist",
+                            "run_kind": "scheduled",
+                            "status": "completed",
+                            "delivery_status": "sent",
+                            "completed_at": "2026-06-15T09:00:00+00:00",
+                            "result": "MEDIA:/tmp/report.pdf",
+                        }
+                    ],
+                }
+            ]
+        }
+        self.schedule_path.write_text(json.dumps(state), encoding="utf-8")
+
+        result = __import__("asyncio").run(self.plugin._run_schedule("history schedhist"))
+
+        self.assertIn("schedhist", result)
+        self.assertIn("run1", result)
+        self.assertIn("delivery=sent", result)
+
+    def test_schedule_redeliver_uses_latest_completed_result(self) -> None:
+        state = {
+            "schedules": [
+                {
+                    "id": "schedsend",
+                    "status": "active",
+                    "platform": "weixin",
+                    "chat_id": "chat-1",
+                    "runs": [
+                        {
+                            "run_id": "oldrun",
+                            "schedule_id": "schedsend",
+                            "status": "completed",
+                            "delivery_status": "sent",
+                            "completed_at": "2026-06-15T08:00:00+00:00",
+                            "result": "old result MEDIA:/tmp/old.pdf",
+                        },
+                        {
+                            "run_id": "newrun",
+                            "schedule_id": "schedsend",
+                            "status": "completed_without_media",
+                            "delivery_status": "failed",
+                            "completed_at": "2026-06-15T09:00:00+00:00",
+                            "result": "new result",
+                        },
+                    ],
+                }
+            ]
+        }
+        self.schedule_path.write_text(json.dumps(state), encoding="utf-8")
+        captured = {}
+
+        def fake_deliver(schedule: dict, content: str):
+            captured["schedule"] = schedule
+            captured["content"] = content
+            return "sent", ""
+
+        with patch.object(self.plugin, "_deliver_schedule_result", side_effect=fake_deliver):
+            result = __import__("asyncio").run(self.plugin._run_schedule("redeliver schedsend"))
+
+        self.assertIn("已重发", result)
+        self.assertEqual(captured["content"], "new result")
+        persisted = json.loads(self.schedule_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["schedules"][0]["runs"][-1]["run_kind"], "redeliver")
+        self.assertEqual(persisted["schedules"][0]["runs"][-1]["source_run_id"], "newrun")
+
+    def test_schedule_retry_force_runs_even_on_non_workday(self) -> None:
+        state = {
+            "schedules": [
+                {
+                    "id": "schedretry",
+                    "status": "active",
+                    "days": 1,
+                    "query": "",
+                    "title": "今日复盘+资讯聚合",
+                    "objective": "今日复盘+资讯聚合",
+                    "timezone": "Asia/Shanghai",
+                    "calendar_policy": "china_workday",
+                    "platform": "weixin",
+                    "chat_id": "chat-1",
+                }
+            ]
+        }
+        self.schedule_path.write_text(json.dumps(state), encoding="utf-8")
+
+        async def fake_run_report(raw_args: str, *, title: str = "", objective: str = ""):
+            return "MEDIA:/tmp/retry.pdf"
+
+        with (
+            patch.object(self.plugin, "_schedule_should_run_today", return_value=(False, "not_china_workday:2026-06-14")),
+            patch.object(self.plugin, "_run_report", side_effect=fake_run_report),
+            patch.object(self.plugin, "_deliver_schedule_result", return_value=("sent", "")),
+        ):
+            result = __import__("asyncio").run(self.plugin._run_schedule("retry schedretry"))
+
+        self.assertIn("schedretry", result)
+        self.assertIn("delivery=sent", result)
+        persisted = json.loads(self.schedule_path.read_text(encoding="utf-8"))
+        run = persisted["schedules"][0]["runs"][0]
+        self.assertEqual(run["run_kind"], "manual_retry")
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual(run["calendar_reason"], "forced:not_china_workday:2026-06-14")
 
     def test_schedule_delivery_uses_hermes_cron_delivery(self) -> None:
         captured = {}
