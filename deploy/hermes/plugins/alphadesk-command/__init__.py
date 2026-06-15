@@ -11,11 +11,13 @@ import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 
 TRIGGER = "采集近30天数据并生成报告"
 COMMAND = "alphadesk-report"
 WERSS_COMMAND = "alphadesk-werss"
+SCHEDULE_COMMAND = "alphadesk-schedule"
 SUPPORTED_PLATFORMS = {"weixin", "lightclawbot"}
 REPORT_SCRIPT = Path.home() / ".hermes" / "skills" / "alphadesk-cloud-report" / "scripts" / "collect_report.py"
 RENDER_SCRIPT = Path.home() / ".hermes" / "skills" / "alphadesk-cloud-report" / "scripts" / "render_report_pdf.py"
@@ -28,6 +30,22 @@ HERMES_SKILLS_DIR = Path.home() / ".hermes" / "skills"
 GROWTH_HUNTER_SKILL_NAME = "a-share-growth-hunter"
 GROWTH_HUNTER_SKILL_PATH = HERMES_SKILLS_DIR / GROWTH_HUNTER_SKILL_NAME / "SKILL.md"
 CROSS_VALIDATION_MAX_CHARS_PER_SKILL = int(os.environ.get("ALPHADESK_CROSS_VALIDATION_MAX_CHARS", "2600"))
+CROSS_VALIDATION_SKILLS = (
+    "announcement-search",
+    "report-search",
+    "hithink-finance-query",
+    "hithink-event-query",
+    "hithink-business-query",
+    "hithink-industry-query",
+    "hithink-market-query",
+    "hithink-insresearch-query",
+    "hithink-astock-selector",
+)
+REPORT_REQUEST_CN_RE = re.compile(r"采集近(?P<days>\d{1,2})天(?:的)?数据.*生成(?:分析)?报告")
+REPORT_FALLBACK_CN_RE = re.compile(r"(生成|输出|整理).{0,8}(信源|三信源|聚合).{0,8}(报告|PDF)", re.I)
+REPORT_TODAY_RE = re.compile(r"(采集|生成|输出|整理).{0,20}(今天|今日|最新|当天).{0,20}(信源|资讯|数据|三信源|聚合).{0,20}(报告|PDF|分析)", re.I)
+SCHEDULE_HINT_RE = re.compile(r"(定时|计划任务|每天|每日|每个工作日|工作日|早上|上午|定期|周期)", re.I)
+SCHEDULE_TIME_RE = re.compile(r"(?:(?:早上|上午)\s*)?(?P<hour>\d{1,2})(?:\s*(?:点|:|：)\s*(?P<minute>\d{1,2})?)?")
 REPORT_REQUEST_RE = re.compile(r"采集近?(?P<days>\d{1,2})天(?:的)?数据.*生成(?:分析)?报告")
 REPORT_FALLBACK_RE = re.compile(r"(生成|输出|做|整理).{0,8}(信源|三信源|聚合).{0,8}(报告|PDF)", re.I)
 ANALYSIS_PREFIX_RE = re.compile(r"(?:帮我|请)?(?:分析一下|分析下|分析|研究一下|研究下|看看|看一下)(?P<query>[\w\u4e00-\u9fff·（）()\- ]{2,60})")
@@ -64,8 +82,12 @@ WERSS_MANAGEMENT_RE = re.compile(
 )
 DEFAULT_AUDIT_PATH = Path.home() / ".hermes" / "alphadesk-command.audit.jsonl"
 DEFAULT_STATE_PATH = Path.home() / ".hermes" / "alphadesk-command.state.json"
+DEFAULT_SCHEDULE_PATH = Path.home() / ".hermes" / "alphadesk-command.schedules.json"
+DEFAULT_SCHEDULE_OUTBOX_PATH = Path.home() / ".hermes" / "alphadesk-command.schedule-outbox.jsonl"
 PDF_MEDIA_RE = re.compile(r"MEDIA:/\S+?\.pdf\b", re.I)
 logger = logging.getLogger(__name__)
+_scheduler = None
+_scheduler_jobs_loaded: set[str] = set()
 
 
 def _compact_text(value: str) -> str:
@@ -74,8 +96,12 @@ def _compact_text(value: str) -> str:
 
 def _match_report_request(value: str) -> int | None:
     compact = _compact_text(value)
+    if REPORT_TODAY_RE.search(compact):
+        return 1
     match = REPORT_REQUEST_RE.search(compact)
-    if not match and not REPORT_FALLBACK_RE.search(compact):
+    if not match:
+        match = REPORT_REQUEST_CN_RE.search(compact)
+    if not match and not REPORT_FALLBACK_RE.search(compact) and not REPORT_FALLBACK_CN_RE.search(compact):
         return None
     if not match:
         return 30
@@ -113,9 +139,6 @@ def _classify_alphadesk_request(value: str) -> dict | None:
     days = _match_report_request(value)
     if days is not None:
         return {"intent": "report", "days": days, "query": ""}
-    query = _match_analysis_request(value)
-    if query:
-        return {"intent": "analysis", "days": 30, "query": query}
     return None
 
 
@@ -199,6 +222,29 @@ def _command_text_for_werss_management(classification: dict) -> str:
     return " ".join(parts)
 
 
+def _command_text_for_schedule(classification: dict) -> str:
+    parts = [
+        f"/{SCHEDULE_COMMAND}",
+        "create",
+        "--days",
+        str(int(classification.get("days") or 30)),
+        "--hour",
+        str(int(classification.get("hour") or 8)),
+        "--minute",
+        str(int(classification.get("minute") or 0)),
+        "--timezone",
+        _quote_command_arg(str(classification.get("timezone") or "Asia/Shanghai")),
+    ]
+    query = str(classification.get("query") or "").strip()
+    if query:
+        parts.extend(["--query", _quote_command_arg(query)])
+    for key in ("platform", "chat_id", "chat_type", "user_id", "user_name"):
+        value = str(classification.get(key) or "").strip()
+        if value:
+            parts.extend([f"--{key.replace('_', '-')}", _quote_command_arg(value)])
+    return " ".join(parts)
+
+
 def _audit_path() -> Path:
     configured = os.environ.get("ALPHADESK_COMMAND_AUDIT_PATH", "").strip()
     return Path(configured) if configured else DEFAULT_AUDIT_PATH
@@ -207,6 +253,16 @@ def _audit_path() -> Path:
 def _state_path() -> Path:
     configured = os.environ.get("ALPHADESK_COMMAND_STATE_PATH", "").strip()
     return Path(configured) if configured else DEFAULT_STATE_PATH
+
+
+def _schedule_path() -> Path:
+    configured = os.environ.get("ALPHADESK_COMMAND_SCHEDULE_PATH", "").strip()
+    return Path(configured) if configured else DEFAULT_SCHEDULE_PATH
+
+
+def _schedule_outbox_path() -> Path:
+    configured = os.environ.get("ALPHADESK_COMMAND_SCHEDULE_OUTBOX_PATH", "").strip()
+    return Path(configured) if configured else DEFAULT_SCHEDULE_OUTBOX_PATH
 
 
 def _source_attr(source, name: str) -> str:
@@ -254,8 +310,6 @@ def _record_alphadesk_request(event, *, intent: str, days: int, query: str) -> N
         query,
         text_preview,
     )
-
-
 def _load_state() -> dict:
     path = _state_path()
     try:
@@ -277,6 +331,133 @@ def _save_state(state: dict) -> None:
         tmp.replace(path)
     except Exception:
         logger.debug("alphadesk state write failed", exc_info=True)
+
+
+def _load_schedule_state() -> dict:
+    path = _schedule_path()
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                schedules = data.setdefault("schedules", [])
+                if isinstance(schedules, list):
+                    return data
+    except Exception:
+        logger.debug("alphadesk schedule state read failed", exc_info=True)
+    return {"schedules": []}
+
+
+def _save_schedule_state(state: dict) -> None:
+    path = _schedule_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        logger.debug("alphadesk schedule state write failed", exc_info=True)
+
+
+def _append_schedule_outbox(item: dict) -> None:
+    path = _schedule_outbox_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except Exception:
+        logger.warning("alphadesk schedule outbox write failed", exc_info=True)
+
+
+def _update_schedule_after_run(schedule_id: str, **updates) -> None:
+    state = _load_schedule_state()
+    changed = False
+    for item in state.get("schedules") or []:
+        if isinstance(item, dict) and item.get("id") == schedule_id:
+            item.update(updates)
+            changed = True
+            break
+    if changed:
+        _save_schedule_state(state)
+
+
+def _scheduled_report_job(schedule_id: str) -> None:
+    state = _load_schedule_state()
+    schedule = next(
+        (item for item in state.get("schedules") or [] if isinstance(item, dict) and item.get("id") == schedule_id),
+        None,
+    )
+    if not schedule or schedule.get("status") != "active":
+        return
+    days = int(schedule.get("days") or 30)
+    query = str(schedule.get("query") or "").strip()
+    raw_args = f"--days {days}"
+    if query:
+        raw_args += f" --query {_quote_command_arg(query)}"
+    started_at = datetime.now(timezone.utc).isoformat()
+    try:
+        result = asyncio.run(_run_report(raw_args))
+        status = "completed" if "MEDIA:" in result else "completed_without_media"
+    except Exception as exc:
+        result = f"scheduled report failed: {type(exc).__name__}: {exc}"
+        status = "failed"
+        logger.warning("alphadesk scheduled report failed", exc_info=True, extra={"schedule_id": schedule_id})
+    completed_at = datetime.now(timezone.utc).isoformat()
+    outbox_item = {
+        "schedule_id": schedule_id,
+        "status": status,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "platform": schedule.get("platform") or "",
+        "chat_id": schedule.get("chat_id") or "",
+        "chat_type": schedule.get("chat_type") or "",
+        "user_id": schedule.get("user_id") or "",
+        "result": result,
+    }
+    _append_schedule_outbox(outbox_item)
+    _update_schedule_after_run(
+        schedule_id,
+        last_run_at=completed_at,
+        last_status=status,
+        last_result_preview=_preview_text(result, 240),
+    )
+
+
+def _ensure_scheduler_started() -> tuple[bool, str]:
+    global _scheduler
+    try:
+        from apscheduler.schedulers.background import BackgroundScheduler
+        from apscheduler.triggers.cron import CronTrigger
+    except Exception as exc:
+        return False, f"APScheduler unavailable: {type(exc).__name__}: {exc}"
+
+    if _scheduler is None:
+        _scheduler = BackgroundScheduler()
+        _scheduler.start()
+
+    state = _load_schedule_state()
+    for item in state.get("schedules") or []:
+        if not isinstance(item, dict) or item.get("status") != "active":
+            continue
+        schedule_id = str(item.get("id") or "")
+        if not schedule_id or schedule_id in _scheduler_jobs_loaded:
+            continue
+        trigger = CronTrigger(
+            day_of_week=str(item.get("day_of_week") or "mon-fri"),
+            hour=int(item.get("hour") or 8),
+            minute=int(item.get("minute") or 0),
+            timezone=str(item.get("timezone") or "Asia/Shanghai"),
+        )
+        _scheduler.add_job(
+            _scheduled_report_job,
+            trigger,
+            args=[schedule_id],
+            id=f"alphadesk-{schedule_id}",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
+        _scheduler_jobs_loaded.add(schedule_id)
+    return True, "APScheduler started"
 
 
 def _remember_session_intent(session_id: str, classification: dict, user_message: str, platform: str) -> None:
@@ -324,9 +505,10 @@ def _alphadesk_pre_llm_context(classification: dict) -> str:
     days = int(classification.get("days") or 30)
     query_arg = f' --query "{query}"' if query else ""
     return (
-        "AlphaDesk mandatory routing context:\n"
-        "- This user request is an AlphaDesk stock/industry/source-report intent.\n"
-        "- You must act as the AlphaDesk industry analyst, not as a generic chat assistant.\n"
+        "AlphaDesk explicit report context:\n"
+        "- This user request explicitly asks for an AlphaDesk source report.\n"
+        "- Keep Hermes as the analyst and use AlphaDesk only as the three-source evidence base.\n"
+        "- Before delivering the final answer, include a concise call list naming the source and skill calls used.\n"
         "- Use AlphaDesk evidence collection first when possible:\n"
         f"  python3 ~/.hermes/skills/alphadesk-cloud-report/scripts/collect_report.py --days {days}{query_arg}\n"
         "- The final user-visible answer must be a PDF file, not a long text report.\n"
@@ -499,6 +681,37 @@ def _strip_embedded_report_requirements(evidence_text: str) -> str:
         base = text.split(marker, 1)[0].rstrip()
         return base + ("\n\n" + cross_section if cross_section else "")
     return text
+
+
+def _format_call_list(*, days: int, query: str, cross_validation: str) -> str:
+    lines = [
+        "本次调用清单：",
+        f"- alphadesk-cloud-report：采集近 {days} 天三信源证据（WeRSS、IMA 知识库、知识星球 MCP）。",
+        "- Hermes：执行自然语言理解、证据综合、HTML 报告生成与 PDF 交付。",
+    ]
+    scoped_query = str(query or "").strip()
+    if scoped_query:
+        lines.append(f"- 查询主题：{scoped_query}")
+        used_skills = []
+        for skill in CROSS_VALIDATION_SKILLS:
+            if f"## {skill}" in cross_validation:
+                used_skills.append(skill)
+        if used_skills:
+            lines.append("- 交叉验证 Skill：" + "、".join(used_skills) + "。")
+        if _looks_like_single_stock_query(scoped_query):
+            lines.append("- 分析框架：a-share-growth-hunter（仅作为结构化分析框架，不作为事实信源）。")
+    else:
+        lines.append("- 交叉验证 Skill：未触发，原因是本次为通用信源聚合报告，没有指定股票/公司/行业主题。")
+    return "\n".join(lines)
+
+
+def _prepend_call_list(response_text: str, call_list: str) -> str:
+    text = str(response_text or "").strip()
+    if not text:
+        return call_list
+    if text.startswith("本次调用清单："):
+        return text
+    return call_list.rstrip() + "\n\n" + text
 
 
 def _evidence_line_value(evidence_text: str, prefix: str) -> str:
@@ -984,6 +1197,8 @@ def _pre_llm_call(**kwargs):
     classification = _classify_alphadesk_request(user_message)
     if classification is None:
         return None
+    if classification.get("intent") != "report":
+        return None
     session_id = str(kwargs.get("session_id") or "")
     _remember_session_intent(session_id, classification, user_message, platform)
     return {"context": _alphadesk_pre_llm_context(classification)}
@@ -1006,13 +1221,14 @@ async def _run_report(raw_args: str) -> str:
     if collect_code != 0 and not evidence.strip():
         return f"AlphaDesk 采集失败，未生成 PDF：exit={collect_code}"
     cross_validation = await _collect_cross_validation_evidence(query)
+    call_list = _format_call_list(days=days, query=query, cross_validation=cross_validation)
     combined_evidence = evidence + ("\n\n" + cross_validation if cross_validation else "")
     html_code, html_report = await _generate_html_with_hermes(combined_evidence, days=days, query=query)
     structured_html = _valid_structured_html(html_report) if html_code == 0 else None
     if structured_html:
         rendered = await _render_text_to_pdf(structured_html, days=days, query=query, is_html=True)
         if "MEDIA:" in rendered:
-            return rendered
+            return _prepend_call_list(rendered, call_list)
         logger.warning("alphadesk analysis pdf render failed, falling back to evidence pdf: %s", rendered)
     fallback_html = _fallback_html_report(
         combined_evidence,
@@ -1020,7 +1236,143 @@ async def _run_report(raw_args: str) -> str:
         query=query,
         invalid_output=html_report if html_code == 0 else f"html_generation_exit={html_code}",
     )
-    return await _render_text_to_pdf(fallback_html, days=days, query=query, is_html=True)
+    return _prepend_call_list(
+        await _render_text_to_pdf(fallback_html, days=days, query=query, is_html=True),
+        call_list,
+    )
+
+
+def _extract_schedule_command_options(raw_args: str) -> tuple[str, dict]:
+    tokens = shlex.split(raw_args or "")
+    action = tokens[0].lower() if tokens else "list"
+    options = {
+        "days": 30,
+        "query": "",
+        "hour": int(os.environ.get("ALPHADESK_SCHEDULE_DEFAULT_HOUR", "8")),
+        "minute": int(os.environ.get("ALPHADESK_SCHEDULE_DEFAULT_MINUTE", "0")),
+        "timezone": os.environ.get("ALPHADESK_SCHEDULE_TIMEZONE", "Asia/Shanghai"),
+        "day_of_week": "mon-fri",
+        "platform": "",
+        "chat_id": "",
+        "chat_type": "",
+        "user_id": "",
+        "user_name": "",
+    }
+    index = 1 if tokens else 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.startswith("--") and index + 1 < len(tokens):
+            key = token[2:].replace("-", "_")
+            value = tokens[index + 1]
+            if key in {"days", "hour", "minute"}:
+                options[key] = int(value)
+            elif key in options:
+                options[key] = value.strip()
+            index += 2
+            continue
+        index += 1
+    options["days"] = max(1, min(30, int(options["days"])))
+    options["hour"] = max(0, min(23, int(options["hour"])))
+    options["minute"] = max(0, min(59, int(options["minute"])))
+    return action, options
+
+
+def _classify_schedule_request(value: str, event=None) -> dict | None:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not text or not SCHEDULE_HINT_RE.search(text):
+        return None
+    days = _match_report_request(text)
+    if days is None:
+        return None
+    default_hour = int(os.environ.get("ALPHADESK_SCHEDULE_DEFAULT_HOUR", "8"))
+    default_minute = int(os.environ.get("ALPHADESK_SCHEDULE_DEFAULT_MINUTE", "0"))
+    hour = default_hour
+    minute = default_minute
+    time_match = SCHEDULE_TIME_RE.search(text)
+    if time_match:
+        parsed_hour = int(time_match.group("hour"))
+        parsed_minute = int(time_match.group("minute") or 0)
+        if 0 <= parsed_hour <= 23 and 0 <= parsed_minute <= 59:
+            hour = parsed_hour
+            minute = parsed_minute
+    source = getattr(event, "source", None) if event is not None else None
+    return {
+        "intent": "schedule_report",
+        "days": days,
+        "query": "",
+        "hour": hour,
+        "minute": minute,
+        "timezone": os.environ.get("ALPHADESK_SCHEDULE_TIMEZONE", "Asia/Shanghai"),
+        "day_of_week": "mon-fri" if "工作日" in text else "*",
+        "platform": str(getattr(getattr(source, "platform", None), "value", "") or "").lower(),
+        "chat_id": _source_attr(source, "chat_id"),
+        "chat_type": _source_attr(source, "chat_type"),
+        "user_id": _source_attr(source, "user_id"),
+        "user_name": _source_attr(source, "user_name"),
+        "content_preview": _preview_text(text),
+    }
+
+
+def _create_schedule(options: dict) -> dict:
+    schedule_id = uuid4().hex[:12]
+    created_at = datetime.now(timezone.utc).isoformat()
+    item = {
+        "id": schedule_id,
+        "status": "active",
+        "created_at": created_at,
+        "updated_at": created_at,
+        "days": int(options.get("days") or 30),
+        "query": str(options.get("query") or ""),
+        "day_of_week": str(options.get("day_of_week") or "mon-fri"),
+        "hour": int(options.get("hour") or 8),
+        "minute": int(options.get("minute") or 0),
+        "timezone": str(options.get("timezone") or "Asia/Shanghai"),
+        "platform": str(options.get("platform") or ""),
+        "chat_id": str(options.get("chat_id") or ""),
+        "chat_type": str(options.get("chat_type") or ""),
+        "user_id": str(options.get("user_id") or ""),
+        "user_name": str(options.get("user_name") or ""),
+    }
+    state = _load_schedule_state()
+    state.setdefault("schedules", []).append(item)
+    _save_schedule_state(state)
+    ok, message = _ensure_scheduler_started()
+    item["scheduler_ready"] = ok
+    item["scheduler_message"] = message
+    return item
+
+
+def _format_schedule_list() -> str:
+    state = _load_schedule_state()
+    schedules = [item for item in state.get("schedules") or [] if isinstance(item, dict)]
+    if not schedules:
+        return "暂无 AlphaDesk 定时报告任务。"
+    lines = ["AlphaDesk 定时报告任务："]
+    for item in schedules:
+        lines.append(
+            f"- {item.get('id')}: {item.get('status')} "
+            f"{item.get('day_of_week')} {int(item.get('hour') or 0):02d}:{int(item.get('minute') or 0):02d} "
+            f"{item.get('timezone')}; lookback={item.get('days')}d; chat={item.get('chat_id') or '-'}"
+        )
+    return "\n".join(lines)
+
+
+async def _run_schedule(raw_args: str) -> str:
+    action, options = _extract_schedule_command_options(raw_args)
+    if action in {"list", "status"}:
+        ok, message = _ensure_scheduler_started()
+        suffix = "" if ok else f"\n调度器状态：{message}"
+        return _format_schedule_list() + suffix
+    if action != "create":
+        return f"不支持的 AlphaDesk 定时任务动作：{action}。可用：create/list。"
+    item = _create_schedule(options)
+    ready_note = "APScheduler 已启动。" if item.get("scheduler_ready") else f"但调度器未启动：{item.get('scheduler_message')}"
+    return (
+        "已创建 AlphaDesk 定时报告任务："
+        f"{item['id']}；每 {item['day_of_week']} "
+        f"{item['hour']:02d}:{item['minute']:02d} {item['timezone']} "
+        f"采集近 {item['days']} 天数据并生成报告。{ready_note}"
+    )
 
 
 def _pre_gateway_dispatch(event, **_kwargs):
@@ -1030,6 +1382,10 @@ def _pre_gateway_dispatch(event, **_kwargs):
         return None
 
     text = getattr(event, "text", "")
+    schedule_classification = _classify_schedule_request(text, event)
+    if schedule_classification is not None:
+        return {"action": "rewrite", "text": _command_text_for_schedule(schedule_classification)}
+
     werss_classification = _classify_werss_management_request(text)
     if werss_classification is not None:
         return {"action": "rewrite", "text": _command_text_for_werss_management(werss_classification)}
@@ -1048,6 +1404,7 @@ def _pre_gateway_dispatch(event, **_kwargs):
 
 
 def register(ctx):
+    _ensure_scheduler_started()
     ctx.register_hook("pre_gateway_dispatch", _pre_gateway_dispatch)
     ctx.register_hook("pre_llm_call", _pre_llm_call)
     ctx.register_hook("transform_llm_output", _transform_llm_output)
@@ -1055,11 +1412,17 @@ def register(ctx):
         COMMAND,
         _run_report,
         description="Generate an AlphaDesk three-source PDF report or scoped analysis evidence pack.",
-        args_hint="[--days 1-30] [--query 股票/公司/行业]",
+        args_hint="[--days 1-30] [--query stock/company/industry]",
     )
     ctx.register_command(
         WERSS_COMMAND,
         _run_werss,
         description="Manage AlphaDesk WeRSS official-account subscriptions and QR authorization.",
-        args_hint="status | search 关键词 | add 名称/编号/id | remove 名称/id | backfill 名称/全部 | login",
+        args_hint="status | search <keyword> | add <name/id> | remove <name/id> | backfill <name/all> | login",
+    )
+    ctx.register_command(
+        SCHEDULE_COMMAND,
+        _run_schedule,
+        description="Create and list AlphaDesk scheduled report jobs backed by APScheduler.",
+        args_hint="create --days 1-30 [--hour 8] [--minute 0] [--timezone Asia/Shanghai] | list",
     )

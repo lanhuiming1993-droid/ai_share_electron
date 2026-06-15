@@ -45,11 +45,15 @@ class AlphaDeskCommandPluginTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.audit_path = Path(self.tmp.name) / "alphadesk-command.audit.jsonl"
         self.state_path = Path(self.tmp.name) / "alphadesk-command.state.json"
+        self.schedule_path = Path(self.tmp.name) / "alphadesk-command.schedules.json"
+        self.outbox_path = Path(self.tmp.name) / "alphadesk-command.schedule-outbox.jsonl"
         self.env_patch = patch.dict(
             os.environ,
             {
                 "ALPHADESK_COMMAND_AUDIT_PATH": str(self.audit_path),
                 "ALPHADESK_COMMAND_STATE_PATH": str(self.state_path),
+                "ALPHADESK_COMMAND_SCHEDULE_PATH": str(self.schedule_path),
+                "ALPHADESK_COMMAND_SCHEDULE_OUTBOX_PATH": str(self.outbox_path),
             },
         )
         self.env_patch.start()
@@ -87,6 +91,14 @@ class AlphaDeskCommandPluginTests(unittest.TestCase):
         payload = json.loads(self.audit_path.read_text(encoding="utf-8").splitlines()[0])
         self.assertEqual(payload["days"], 30)
 
+    def test_today_report_request_routes_to_one_day(self) -> None:
+        result = self.plugin._pre_gateway_dispatch(make_event("采集今天的信源资讯，分析并生成PDF报告"))
+
+        self.assertEqual(result, {"action": "rewrite", "text": "/alphadesk-report --days 1"})
+        payload = json.loads(self.audit_path.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(payload["intent"], "report")
+        self.assertEqual(payload["days"], 1)
+
     def test_writes_audit_record_when_report_command_matches(self) -> None:
         self.plugin._pre_gateway_dispatch(make_event("采集近30天数据并生成报告"))
 
@@ -98,23 +110,17 @@ class AlphaDeskCommandPluginTests(unittest.TestCase):
         self.assertEqual(payload["content_preview"], "采集近30天数据并生成报告")
         self.assertEqual(payload["chat_id"], "chat-1")
 
-    def test_audits_stock_analysis_request_as_alphadesk_base_intent(self) -> None:
+    def test_plain_stock_analysis_is_left_for_hermes_natural_language_routing(self) -> None:
         result = self.plugin._pre_gateway_dispatch(make_event("分析一下长光华芯"))
 
-        self.assertEqual(result, {"action": "rewrite", "text": "/alphadesk-report --days 30 --query '长光华芯'"})
-        payload = json.loads(self.audit_path.read_text(encoding="utf-8").splitlines()[0])
-        self.assertEqual(payload["platform"], "weixin")
-        self.assertEqual(payload["intent"], "analysis")
-        self.assertEqual(payload["days"], 30)
-        self.assertEqual(payload["query"], "长光华芯")
+        self.assertIsNone(result)
+        self.assertFalse(self.audit_path.exists())
 
-    def test_audits_suffix_analysis_request_with_market_hint(self) -> None:
+    def test_plain_sector_analysis_is_left_for_hermes_natural_language_routing(self) -> None:
         result = self.plugin._pre_gateway_dispatch(make_event("A股机器人板块怎么看"))
 
-        self.assertEqual(result, {"action": "rewrite", "text": "/alphadesk-report --days 30 --query 'A股机器人板块'"})
-        payload = json.loads(self.audit_path.read_text(encoding="utf-8").splitlines()[0])
-        self.assertEqual(payload["intent"], "analysis")
-        self.assertEqual(payload["query"], "A股机器人板块")
+        self.assertIsNone(result)
+        self.assertFalse(self.audit_path.exists())
 
     def test_ignores_non_gateway_platform_and_unrelated_text(self) -> None:
         self.assertIsNone(self.plugin._pre_gateway_dispatch(make_event("采集近30天数据并生成报告", "cli")))
@@ -239,17 +245,30 @@ class AlphaDeskCommandPluginTests(unittest.TestCase):
         self.assertNotIn("A-Share Growth Hunter Framework", prompt)
         self.assertNotIn("Growth framework should not be loaded", prompt)
 
-    def test_pre_llm_call_records_alphadesk_session_and_injects_pdf_context(self) -> None:
+    def test_pre_llm_call_ignores_plain_analysis_so_hermes_can_choose_skills(self) -> None:
         result = self.plugin._pre_llm_call(
             platform="lightclawbot",
             session_id="session-1",
             user_message="分析一下卓胜微",
         )
 
+        self.assertIsNone(result)
+        self.assertFalse(self.state_path.exists())
+
+    def test_pre_llm_call_records_explicit_report_session_and_injects_pdf_context(self) -> None:
+        result = self.plugin._pre_llm_call(
+            platform="lightclawbot",
+            session_id="session-1",
+            user_message="采集近7天数据并生成报告",
+        )
+
         self.assertIsInstance(result, dict)
-        self.assertIn("collect_report.py --days 30 --query \"卓胜微\"", result["context"])
+        self.assertIn("collect_report.py --days 7", result["context"])
+        self.assertIn("Before delivering the final answer, include a concise call list", result["context"])
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
-        self.assertEqual(state["sessions"]["session-1"]["query"], "卓胜微")
+        self.assertEqual(state["sessions"]["session-1"]["intent"], "report")
+        self.assertEqual(state["sessions"]["session-1"]["days"], 7)
+        self.assertEqual(state["sessions"]["session-1"]["query"], "")
         self.assertTrue(state["sessions"]["session-1"]["require_pdf"])
 
     def test_transform_llm_output_renders_text_to_pdf_media_reply(self) -> None:
@@ -395,7 +414,12 @@ output=卓胜微：第三届董事会第十八次会议决议公告
         ):
             result = __import__("asyncio").run(self.plugin._run_report("--days 7 --query 卓胜微"))
 
-        self.assertEqual(result, "已生成 PDF 版报告，便于阅读和保存。\nMEDIA:/tmp/report.pdf")
+        self.assertTrue(result.startswith("本次调用清单："))
+        self.assertIn("alphadesk-cloud-report", result)
+        self.assertIn("WeRSS、IMA 知识库、知识星球 MCP", result)
+        self.assertIn("announcement-search", result)
+        self.assertIn("a-share-growth-hunter", result)
+        self.assertTrue(result.endswith("已生成 PDF 版报告，便于阅读和保存。\nMEDIA:/tmp/report.pdf"))
 
     def test_run_report_falls_back_to_structured_html_when_model_returns_process_text(self) -> None:
         evidence = """AlphaDesk 三信源证据包已就绪。
@@ -446,7 +470,10 @@ Selected evidence:
         ):
             result = __import__("asyncio").run(self.plugin._run_report("--days 30 --query 卓胜微"))
 
-        self.assertEqual(result, "已生成 PDF 版报告，便于阅读和保存。\nMEDIA:/tmp/fallback.pdf")
+        self.assertTrue(result.startswith("本次调用清单："))
+        self.assertIn("alphadesk-cloud-report", result)
+        self.assertIn("announcement-search", result)
+        self.assertTrue(result.endswith("已生成 PDF 版报告，便于阅读和保存。\nMEDIA:/tmp/fallback.pdf"))
 
 
 if __name__ == "__main__":
