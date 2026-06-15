@@ -58,6 +58,7 @@ from backend.runtime_health import (
 )
 from backend.source_registry import CANONICAL_CHANNEL_NAMES, source_catalog, tool_catalog
 from backend.subprocess_utils import hidden_window_creationflags
+from backend.ths_flash_source import check_ths_flash
 from backend.twtapi_source import (
     DEFAULT_TWTAPI_API_BASE,
     normalize_twtapi_config,
@@ -231,7 +232,7 @@ class ChannelInput(BaseModel):
     name: str
     type: str
     url: str = ""
-    collection_mode: Literal["akshare", "industry_news", "wechat_rss", "ima_knowledge_base", "itick_market_data", "x_twtapi", "zsxq_mcp", "requests", "playwright", "manual"] = "playwright"
+    collection_mode: Literal["akshare", "industry_news", "ths_flash", "wechat_rss", "ima_knowledge_base", "itick_market_data", "x_twtapi", "zsxq_mcp", "requests", "playwright", "manual"] = "playwright"
     status: Literal["online", "pending", "offline"] = "pending"
     notes: str = ""
     validation_url: str = ""
@@ -1204,6 +1205,41 @@ def init_db() -> None:
             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
+                "ths-flash",
+                "同花顺 7x24 快讯",
+                "公开市场快讯",
+                "https://news.10jqka.com.cn/tapp/news/push/stock/",
+                "ths_flash",
+                "pending",
+                "同花顺公开 7x24 快讯接口；按时间窗分页采集，color=2 作为重要红字快讯优先级信号，并补抓正文 URL。",
+                "fixed",
+                86,
+                1,
+                1,
+                1,
+                now(),
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE channels
+            SET name='同花顺 7x24 快讯',type='公开市场快讯',
+                url='https://news.10jqka.com.cn/tapp/news/push/stock/',
+                collection_mode='ths_flash',
+                notes='同花顺公开 7x24 快讯接口；按时间窗分页采集，color=2 作为重要红字快讯优先级信号，并补抓正文 URL。',
+                parsing_strategy='fixed',normalization_quality_threshold=86,max_scrolls=1,
+                research_enabled=1,builtin=1
+            WHERE id='ths-flash'
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO channels(
+              id,name,type,url,collection_mode,status,notes,parsing_strategy,
+              normalization_quality_threshold,max_scrolls,research_enabled,builtin,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
                 "wechat-mp-rss",
                 "微信公众号（WeRSS）",
                 "外部 RSS 聚合",
@@ -1766,6 +1802,34 @@ def fixed_normalized_items(snapshot: sqlite3.Row, mode: str = "fixed") -> tuple[
                 "attachments": [],
                 "metadata": metadata,
                 "quality_score": 72 if payload.get("category") == "collector_diagnostics" else 88,
+                "normalization_mode": mode,
+            }
+        ], ""
+    if isinstance(payload, dict) and payload.get("platform") == "tonghuashun_flash":
+        title = str(payload.get("title") or "").strip()
+        item_content = str(payload.get("content") or payload.get("digest") or title).strip()
+        item_source_url = str(payload.get("source_url") or source_url).strip()
+        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        priority = str(payload.get("priority") or "normal")
+        return [
+            {
+                "item_key": stable_item_key(snapshot["channel_id"], item_source_url, occurred_at, title, item_content),
+                "occurred_at": occurred_at,
+                "author": str(payload.get("source") or "tonghuashun_7x24")[:255],
+                "title": title[:500],
+                "content": item_content,
+                "source_url": item_source_url,
+                "attachments": [],
+                "metadata": {
+                    **metadata,
+                    "platform": payload["platform"],
+                    "adapter": payload.get("adapter", ""),
+                    "category": payload.get("category", ""),
+                    "priority": priority,
+                    "query": payload.get("query", ""),
+                    "collection_window": payload.get("collection_window", {}),
+                },
+                "quality_score": 92 if priority == "high" else 86,
                 "normalization_mode": mode,
             }
         ], ""
@@ -3526,6 +3590,15 @@ def check_channel(channel_id: str) -> dict:
         )
         log_event(logger, "INFO" if result["status"] == "online" else "WARNING", "channel.check.completed", channel_id=channel_id, status=result["status"], message=result["message"])
         return result
+    if channel_id == "ths-flash" and channel:
+        result = check_ths_flash()
+        with db() as conn:
+            conn.execute(
+                "UPDATE channels SET status=?,last_check=?,updated_at=? WHERE id=?",
+                (result["status"], result["checked_at"], result["checked_at"], channel_id),
+            )
+        log_event(logger, "INFO" if result["status"] == "online" else "WARNING", "channel.check.completed", channel_id=channel_id, status=result["status"], message=result["message"])
+        return result
     if channel_id == "x-twtapi" and channel:
         result = twtapi_status(x_twtapi_channel_config())
         with db() as conn:
@@ -3601,7 +3674,7 @@ def refresh_browser_channel_states() -> None:
         channels = [
             dict(row)
             for row in conn.execute(
-                "SELECT id FROM channels WHERE collection_mode='playwright' OR id IN ('web-rumors','akshare','industry-news','wechat-mp-rss','ima-knowledge','itick','x-twtapi','zsxq')"
+                "SELECT id FROM channels WHERE collection_mode='playwright' OR id IN ('web-rumors','akshare','industry-news','ths-flash','wechat-mp-rss','ima-knowledge','itick','x-twtapi','zsxq')"
             )
         ]
     for channel in channels:
@@ -4734,7 +4807,7 @@ def create_task(payload: TaskInput) -> dict:
 EVIDENCE_LAYERS = ("local_source_snapshots", "market_data", "http_requests", "playwright", "model_knowledge")
 EVIDENCE_LAYER_ALIASES = {"akshare": "market_data"}
 MANDATORY_RESEARCH_LAYERS = ("market_data",)
-REALTIME_STOCK_COLLECTION_MODES = {"akshare", "itick_market_data", "industry_news", "x_twtapi"}
+REALTIME_STOCK_COLLECTION_MODES = {"akshare", "itick_market_data", "industry_news", "ths_flash", "x_twtapi"}
 
 
 def record_agent_event(task_id: str, event_type: str, detail: dict | str) -> None:
@@ -4769,7 +4842,7 @@ def channel_ids_for_layer(layer: str) -> list[str]:
     layer = normalize_evidence_layer(layer)
     modes = {
         "market_data": ("akshare", "itick_market_data"),
-        "http_requests": ("requests", "industry_news", "wechat_rss", "ima_knowledge_base", "x_twtapi", "zsxq_mcp"),
+        "http_requests": ("requests", "industry_news", "ths_flash", "wechat_rss", "ima_knowledge_base", "x_twtapi", "zsxq_mcp"),
         "playwright": ("playwright",),
     }.get(layer)
     if not modes:

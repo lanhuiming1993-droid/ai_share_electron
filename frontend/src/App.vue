@@ -2329,6 +2329,7 @@ onUnmounted(() => {
               <option value="itick_market_data">iTick 行情 API</option>
               <option value="x_twtapi">X / Twitter（TwtAPI）</option>
               <option value="zsxq_mcp">知识星球 MCP</option>
+              <option value="ths_flash">同花顺 7x24 快讯</option>
               <option value="industry_news">产业趋势公开资讯</option>
               <option value="wechat_rss">微信公众号 WeRSS RSS</option>
               <option value="ima_knowledge_base">IMA 知识库 OpenAPI</option>

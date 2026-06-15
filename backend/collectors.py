@@ -20,6 +20,7 @@ from backend.ima_openapi import collect_ima_knowledge_base
 from backend.industry_news_sources import collect_public_industry_news
 from backend.itick_source import collect_itick_market_data
 from backend.subprocess_utils import hidden_window_creationflags
+from backend.ths_flash_source import collect_ths_flash
 from backend.twtapi_source import collect_twtapi_search
 from backend.wechat_rss import collect_werss
 from backend.zsxq_mcp_source import collect_zsxq_mcp
@@ -477,6 +478,8 @@ def collect_channel(channel: dict[str, Any], window: dict[str, str], profile: Pa
         return collect_akshare(channel, window, query)
     if mode == "industry_news":
         return collect_public_industry_news(channel["id"], window, query)
+    if mode == "ths_flash":
+        return collect_ths_flash(channel["id"], window, query)
     if mode == "wechat_rss":
         return collect_werss(channel, window, query)
     if mode == "ima_knowledge_base":

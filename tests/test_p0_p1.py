@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from backend.collectors import collect_http
 from backend.industry_news_sources import collect_public_industry_news
 from backend.model_gateway import GatewayResult, ModelGateway, ProviderRuntimeConfig
+from backend.ths_flash_source import collect_ths_flash
 from backend.worker import CollectionWorker
 
 
@@ -1019,17 +1020,18 @@ class MainBehaviorTests(unittest.TestCase):
     def test_research_layer_mapping_honors_enabled_market_and_werss_channels(self) -> None:
         with self.main.db() as conn:
             conn.execute("UPDATE channels SET status='offline',research_enabled=0")
-            conn.execute("UPDATE channels SET status='online',research_enabled=1 WHERE id IN ('akshare','itick','wechat-mp-rss','x-twtapi')")
+            conn.execute("UPDATE channels SET status='online',research_enabled=1 WHERE id IN ('akshare','itick','wechat-mp-rss','ths-flash','x-twtapi')")
         self.assertEqual(set(self.main.channel_ids_for_layer("market_data")), {"akshare", "itick"})
         self.assertEqual(set(self.main.channel_ids_for_layer("akshare")), {"akshare", "itick"})
         self.assertIn("wechat-mp-rss", self.main.channel_ids_for_layer("http_requests"))
+        self.assertIn("ths-flash", self.main.channel_ids_for_layer("http_requests"))
         self.assertIn("x-twtapi", self.main.channel_ids_for_layer("http_requests"))
 
     def test_stock_realtime_sources_bypass_recent_collection_watermark(self) -> None:
         current = timestamp()
         with self.main.db() as conn:
             conn.execute("UPDATE channels SET status='offline',research_enabled=0")
-            conn.execute("UPDATE channels SET status='online',research_enabled=1 WHERE id IN ('akshare','itick','industry-news','x-twtapi')")
+            conn.execute("UPDATE channels SET status='online',research_enabled=1 WHERE id IN ('akshare','itick','industry-news','ths-flash','x-twtapi')")
             conn.execute(
                 "INSERT INTO channels(id,name,type,url,collection_mode,status,research_enabled,updated_at) VALUES('plain-http','plain','test','https://example.test/{query}','requests','online',1,?)",
                 (current,),
@@ -1040,6 +1042,7 @@ class MainBehaviorTests(unittest.TestCase):
                     ("akshare", "300782", current),
                     ("itick", "300782", current),
                     ("industry-news", "300782", current),
+                    ("ths-flash", "300782", current),
                     ("x-twtapi", "300782", current),
                     ("plain-http", "300782", current),
                 ],
@@ -1047,7 +1050,7 @@ class MainBehaviorTests(unittest.TestCase):
         result = self.main.create_source_job(
             self.main.SourceJobInput(
                 action="collect",
-                channel_ids=["akshare", "itick", "industry-news", "x-twtapi", "plain-http"],
+                channel_ids=["akshare", "itick", "industry-news", "ths-flash", "x-twtapi", "plain-http"],
                 lookback_days=30,
                 parent_task_id="task-realtime",
                 query="300782",
@@ -1055,7 +1058,7 @@ class MainBehaviorTests(unittest.TestCase):
             )
         )
         self.assertEqual(result["status"], "queued")
-        self.assertEqual({window["channel_id"] for window in result["windows"]}, {"akshare", "itick", "industry-news", "x-twtapi"})
+        self.assertEqual({window["channel_id"] for window in result["windows"]}, {"akshare", "itick", "industry-news", "ths-flash", "x-twtapi"})
 
     def test_stock_research_refreshes_all_online_sources_before_analysis(self) -> None:
         now = timestamp()
@@ -1348,6 +1351,99 @@ class ModelGatewayBehaviorTests(unittest.TestCase):
 
 
 class PaginationBehaviorTests(unittest.TestCase):
+    def test_ths_flash_pages_until_window_boundary_and_prioritizes_red_items(self) -> None:
+        end = datetime.now(timezone.utc).astimezone().replace(microsecond=0)
+        start = end - timedelta(minutes=10)
+
+        class Collector:
+            def __init__(self) -> None:
+                self.pages: list[int] = []
+                self.article_urls: list[str] = []
+
+            def fetch_page(self, page=1, page_size=50):
+                self.pages.append(page)
+                if page == 1:
+                    return [
+                        {
+                            "id": "new",
+                            "seq": "seq-new",
+                            "ctime": int((end - timedelta(minutes=2)).timestamp()),
+                            "rtime": int((end - timedelta(minutes=2)).timestamp()),
+                            "title": "中际旭创快速拉升",
+                            "digest": "光模块概念异动",
+                            "url": "https://news.10jqka.com.cn/20260615/c1.shtml",
+                            "color": "2",
+                            "import": "3",
+                            "stock": [{"name": "中际旭创", "stockCode": "300308"}],
+                            "tagInfo": [{"name": "光模块", "score": "0.8"}],
+                        }
+                    ]
+                return [
+                    {
+                        "id": "old",
+                        "seq": "seq-old",
+                        "ctime": int((start - timedelta(minutes=1)).timestamp()),
+                        "rtime": int((start - timedelta(minutes=1)).timestamp()),
+                        "title": "旧快讯",
+                        "digest": "old",
+                        "url": "https://news.10jqka.com.cn/20260615/c0.shtml",
+                        "color": "1",
+                    }
+                ]
+
+            def fetch_article_text(self, url):
+                self.article_urls.append(url)
+                return "正文提到 AI 光模块订单催化。", ""
+
+        collector = Collector()
+        snapshots = collect_ths_flash(
+            "ths-flash",
+            {"window_start": start.isoformat(), "window_end": end.isoformat()},
+            "中际旭创为什么突然拉升涨停",
+            collector=collector,
+        )
+        self.assertEqual(collector.pages, [1, 2])
+        self.assertEqual(collector.article_urls, ["https://news.10jqka.com.cn/20260615/c1.shtml"])
+        self.assertEqual(len(snapshots), 1)
+        payload = json.loads(snapshots[0]["content"])
+        self.assertEqual(payload["platform"], "tonghuashun_flash")
+        self.assertEqual(payload["priority"], "high")
+        self.assertEqual(payload["content"], "正文提到 AI 光模块订单催化。")
+        self.assertEqual(payload["metadata"]["color"], "2")
+        self.assertEqual(payload["metadata"]["stock"][0]["stockCode"], "300308")
+
+    def test_ths_flash_can_match_loose_trigger_from_article_body(self) -> None:
+        end = datetime.now(timezone.utc).astimezone().replace(microsecond=0)
+        start = end - timedelta(minutes=5)
+
+        class Collector:
+            def fetch_page(self, page=1, page_size=50):
+                return [] if page > 1 else [
+                    {
+                        "id": "body-match",
+                        "seq": "seq-body",
+                        "ctime": int((end - timedelta(minutes=1)).timestamp()),
+                        "rtime": int((end - timedelta(minutes=1)).timestamp()),
+                        "title": "盘中异动",
+                        "digest": "相关个股快速拉升",
+                        "url": "https://news.10jqka.com.cn/20260615/c2.shtml",
+                        "color": "1",
+                    }
+                ]
+
+            def fetch_article_text(self, url):
+                return "机器人执行器方向出现资金关注，相关产业链公司走强。", ""
+
+        snapshots = collect_ths_flash(
+            "ths-flash",
+            {"window_start": start.isoformat(), "window_end": end.isoformat()},
+            "机器人方向为什么拉升",
+            collector=Collector(),
+        )
+        self.assertEqual(len(snapshots), 1)
+        payload = json.loads(snapshots[0]["content"])
+        self.assertIn("机器人执行器", payload["content"])
+
     def test_public_industry_news_pages_until_window_boundary(self) -> None:
         end = datetime.now(timezone.utc).astimezone().replace(microsecond=0)
         start = end - timedelta(days=2)
