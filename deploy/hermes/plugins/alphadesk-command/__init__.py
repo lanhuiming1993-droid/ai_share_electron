@@ -12,6 +12,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 
 TRIGGER = "采集近30天数据并生成报告"
@@ -45,7 +46,12 @@ REPORT_REQUEST_CN_RE = re.compile(r"采集近(?P<days>\d{1,2})天(?:的)?数据.
 REPORT_FALLBACK_CN_RE = re.compile(r"(生成|输出|整理).{0,8}(信源|三信源|聚合).{0,8}(报告|PDF)", re.I)
 REPORT_TODAY_RE = re.compile(r"(采集|生成|输出|整理).{0,20}(今天|今日|最新|当天).{0,20}(信源|资讯|数据|三信源|聚合).{0,20}(报告|PDF|分析)", re.I)
 SCHEDULE_HINT_RE = re.compile(r"(定时|计划任务|每天|每日|每个工作日|工作日|早上|上午|定期|周期)", re.I)
-SCHEDULE_TIME_RE = re.compile(r"(?:(?:早上|上午)\s*)?(?P<hour>\d{1,2})(?:\s*(?:点|:|：)\s*(?P<minute>\d{1,2})?)?")
+SCHEDULE_LIST_RE = re.compile(r"(列出|查看|查询|看看|有哪些|列表).{0,12}(定时|计划任务|任务)", re.I)
+SCHEDULE_DELETE_RE = re.compile(r"(删除|取消|移除|停用|关闭).{0,12}(定时|计划任务|任务)(?:\s*(?P<id>[a-f0-9]{6,32}))?", re.I)
+SCHEDULE_TIME_RE = re.compile(
+    r"(?:早上|上午)\s*(?P<morning_hour>\d{1,2})(?:\s*(?:点|:|：)\s*(?P<morning_minute>\d{1,2})?)?"
+    r"|(?P<hour>\d{1,2})\s*(?:点|:|：)\s*(?P<minute>\d{1,2})?"
+)
 REPORT_REQUEST_RE = re.compile(r"采集近?(?P<days>\d{1,2})天(?:的)?数据.*生成(?:分析)?报告")
 REPORT_FALLBACK_RE = re.compile(r"(生成|输出|做|整理).{0,8}(信源|三信源|聚合).{0,8}(报告|PDF)", re.I)
 ANALYSIS_PREFIX_RE = re.compile(r"(?:帮我|请)?(?:分析一下|分析下|分析|研究一下|研究下|看看|看一下)(?P<query>[\w\u4e00-\u9fff·（）()\- ]{2,60})")
@@ -223,6 +229,12 @@ def _command_text_for_werss_management(classification: dict) -> str:
 
 
 def _command_text_for_schedule(classification: dict) -> str:
+    action = str(classification.get("action") or "create").strip().lower()
+    if action in {"list", "status"}:
+        return f"/{SCHEDULE_COMMAND} list"
+    if action in {"delete", "remove", "cancel", "disable"}:
+        schedule_id = str(classification.get("schedule_id") or "").strip()
+        return f"/{SCHEDULE_COMMAND} delete {schedule_id}".rstrip()
     parts = [
         f"/{SCHEDULE_COMMAND}",
         "create",
@@ -234,6 +246,10 @@ def _command_text_for_schedule(classification: dict) -> str:
         str(int(classification.get("minute") or 0)),
         "--timezone",
         _quote_command_arg(str(classification.get("timezone") or "Asia/Shanghai")),
+        "--day-of-week",
+        _quote_command_arg(str(classification.get("day_of_week") or "*")),
+        "--calendar-policy",
+        _quote_command_arg(str(classification.get("calendar_policy") or "daily")),
     ]
     query = str(classification.get("query") or "").strip()
     if query:
@@ -380,6 +396,32 @@ def _update_schedule_after_run(schedule_id: str, **updates) -> None:
         _save_schedule_state(state)
 
 
+def _local_schedule_date(schedule: dict):
+    timezone_name = str(schedule.get("timezone") or "Asia/Shanghai")
+    try:
+        return datetime.now(ZoneInfo(timezone_name)).date()
+    except Exception:
+        return datetime.now(timezone.utc).date()
+
+
+def _is_china_workday(day) -> bool:
+    from chinese_calendar import is_workday
+
+    return bool(is_workday(day))
+
+
+def _schedule_should_run_today(schedule: dict) -> tuple[bool, str]:
+    policy = str(schedule.get("calendar_policy") or "daily").strip().lower()
+    if policy in {"", "daily", "none"}:
+        return True, "daily"
+    if policy == "china_workday":
+        day = _local_schedule_date(schedule)
+        if _is_china_workday(day):
+            return True, f"china_workday:{day.isoformat()}"
+        return False, f"not_china_workday:{day.isoformat()}"
+    return True, f"unknown_policy:{policy}"
+
+
 def _scheduled_report_job(schedule_id: str) -> None:
     state = _load_schedule_state()
     schedule = next(
@@ -387,6 +429,29 @@ def _scheduled_report_job(schedule_id: str) -> None:
         None,
     )
     if not schedule or schedule.get("status") != "active":
+        return
+    should_run, calendar_reason = _schedule_should_run_today(schedule)
+    if not should_run:
+        completed_at = datetime.now(timezone.utc).isoformat()
+        outbox_item = {
+            "schedule_id": schedule_id,
+            "status": "skipped",
+            "reason": calendar_reason,
+            "started_at": completed_at,
+            "completed_at": completed_at,
+            "platform": schedule.get("platform") or "",
+            "chat_id": schedule.get("chat_id") or "",
+            "chat_type": schedule.get("chat_type") or "",
+            "user_id": schedule.get("user_id") or "",
+            "result": f"Skipped scheduled AlphaDesk report: {calendar_reason}",
+        }
+        _append_schedule_outbox(outbox_item)
+        _update_schedule_after_run(
+            schedule_id,
+            last_run_at=completed_at,
+            last_status="skipped",
+            last_result_preview=calendar_reason,
+        )
         return
     days = int(schedule.get("days") or 30)
     query = str(schedule.get("query") or "").strip()
@@ -411,6 +476,7 @@ def _scheduled_report_job(schedule_id: str) -> None:
         "chat_id": schedule.get("chat_id") or "",
         "chat_type": schedule.get("chat_type") or "",
         "user_id": schedule.get("user_id") or "",
+        "calendar_reason": calendar_reason,
         "result": result,
     }
     _append_schedule_outbox(outbox_item)
@@ -441,8 +507,9 @@ def _ensure_scheduler_started() -> tuple[bool, str]:
         schedule_id = str(item.get("id") or "")
         if not schedule_id or schedule_id in _scheduler_jobs_loaded:
             continue
+        day_of_week = "*" if str(item.get("calendar_policy") or "") == "china_workday" else str(item.get("day_of_week") or "*")
         trigger = CronTrigger(
-            day_of_week=str(item.get("day_of_week") or "mon-fri"),
+            day_of_week=day_of_week,
             hour=int(item.get("hour") or 8),
             minute=int(item.get("minute") or 0),
             timezone=str(item.get("timezone") or "Asia/Shanghai"),
@@ -1252,6 +1319,8 @@ def _extract_schedule_command_options(raw_args: str) -> tuple[str, dict]:
         "minute": int(os.environ.get("ALPHADESK_SCHEDULE_DEFAULT_MINUTE", "0")),
         "timezone": os.environ.get("ALPHADESK_SCHEDULE_TIMEZONE", "Asia/Shanghai"),
         "day_of_week": "mon-fri",
+        "calendar_policy": "daily",
+        "schedule_id": "",
         "platform": "",
         "chat_id": "",
         "chat_type": "",
@@ -1270,6 +1339,8 @@ def _extract_schedule_command_options(raw_args: str) -> tuple[str, dict]:
                 options[key] = value.strip()
             index += 2
             continue
+        if action in {"delete", "remove", "cancel", "disable"} and not options.get("schedule_id"):
+            options["schedule_id"] = token.strip()
         index += 1
     options["days"] = max(1, min(30, int(options["days"])))
     options["hour"] = max(0, min(23, int(options["hour"])))
@@ -1279,7 +1350,18 @@ def _extract_schedule_command_options(raw_args: str) -> tuple[str, dict]:
 
 def _classify_schedule_request(value: str, event=None) -> dict | None:
     text = re.sub(r"\s+", " ", str(value or "")).strip()
-    if not text or not SCHEDULE_HINT_RE.search(text):
+    if not text:
+        return None
+    delete_match = SCHEDULE_DELETE_RE.search(text)
+    if delete_match:
+        id_match = re.search(r"\b[a-f0-9]{6,32}\b", text, re.I)
+        return {
+            "action": "delete",
+            "schedule_id": str((id_match.group(0) if id_match else delete_match.group("id")) or "").strip(),
+        }
+    if SCHEDULE_LIST_RE.search(text):
+        return {"action": "list"}
+    if not SCHEDULE_HINT_RE.search(text):
         return None
     days = _match_report_request(text)
     if days is None:
@@ -1290,20 +1372,22 @@ def _classify_schedule_request(value: str, event=None) -> dict | None:
     minute = default_minute
     time_match = SCHEDULE_TIME_RE.search(text)
     if time_match:
-        parsed_hour = int(time_match.group("hour"))
-        parsed_minute = int(time_match.group("minute") or 0)
+        parsed_hour = int(time_match.group("morning_hour") or time_match.group("hour"))
+        parsed_minute = int(time_match.group("morning_minute") or time_match.group("minute") or 0)
         if 0 <= parsed_hour <= 23 and 0 <= parsed_minute <= 59:
             hour = parsed_hour
             minute = parsed_minute
     source = getattr(event, "source", None) if event is not None else None
     return {
+        "action": "create",
         "intent": "schedule_report",
         "days": days,
         "query": "",
         "hour": hour,
         "minute": minute,
         "timezone": os.environ.get("ALPHADESK_SCHEDULE_TIMEZONE", "Asia/Shanghai"),
-        "day_of_week": "mon-fri" if "工作日" in text else "*",
+        "day_of_week": "*",
+        "calendar_policy": "china_workday" if "工作日" in text else "daily",
         "platform": str(getattr(getattr(source, "platform", None), "value", "") or "").lower(),
         "chat_id": _source_attr(source, "chat_id"),
         "chat_type": _source_attr(source, "chat_type"),
@@ -1327,6 +1411,7 @@ def _create_schedule(options: dict) -> dict:
         "hour": int(options.get("hour") or 8),
         "minute": int(options.get("minute") or 0),
         "timezone": str(options.get("timezone") or "Asia/Shanghai"),
+        "calendar_policy": str(options.get("calendar_policy") or "daily"),
         "platform": str(options.get("platform") or ""),
         "chat_id": str(options.get("chat_id") or ""),
         "chat_type": str(options.get("chat_type") or ""),
@@ -1342,6 +1427,34 @@ def _create_schedule(options: dict) -> dict:
     return item
 
 
+def _delete_schedule(schedule_id: str) -> tuple[bool, str]:
+    schedule_id = str(schedule_id or "").strip()
+    if not schedule_id:
+        return False, "请提供要删除的定时任务 ID。可先执行 /alphadesk-schedule list 查看。"
+    state = _load_schedule_state()
+    matches = [
+        item for item in state.get("schedules") or []
+        if isinstance(item, dict) and str(item.get("id") or "").startswith(schedule_id)
+    ]
+    if not matches:
+        return False, f"未找到定时任务：{schedule_id}"
+    if len(matches) > 1:
+        ids = ", ".join(str(item.get("id")) for item in matches)
+        return False, f"任务 ID 前缀不唯一，请提供更完整 ID：{ids}"
+    item = matches[0]
+    item["status"] = "deleted"
+    item["updated_at"] = datetime.now(timezone.utc).isoformat()
+    _save_schedule_state(state)
+    full_id = str(item.get("id") or "")
+    if _scheduler is not None:
+        try:
+            _scheduler.remove_job(f"alphadesk-{full_id}")
+        except Exception:
+            logger.debug("alphadesk schedule remove_job skipped", exc_info=True)
+    _scheduler_jobs_loaded.discard(full_id)
+    return True, full_id
+
+
 def _format_schedule_list() -> str:
     state = _load_schedule_state()
     schedules = [item for item in state.get("schedules") or [] if isinstance(item, dict)]
@@ -1352,7 +1465,8 @@ def _format_schedule_list() -> str:
         lines.append(
             f"- {item.get('id')}: {item.get('status')} "
             f"{item.get('day_of_week')} {int(item.get('hour') or 0):02d}:{int(item.get('minute') or 0):02d} "
-            f"{item.get('timezone')}; lookback={item.get('days')}d; chat={item.get('chat_id') or '-'}"
+            f"{item.get('timezone')}; policy={item.get('calendar_policy') or 'daily'}; "
+            f"lookback={item.get('days')}d; chat={item.get('chat_id') or '-'}"
         )
     return "\n".join(lines)
 
@@ -1363,15 +1477,18 @@ async def _run_schedule(raw_args: str) -> str:
         ok, message = _ensure_scheduler_started()
         suffix = "" if ok else f"\n调度器状态：{message}"
         return _format_schedule_list() + suffix
+    if action in {"delete", "remove", "cancel", "disable"}:
+        ok, message = _delete_schedule(str(options.get("schedule_id") or ""))
+        return f"已删除 AlphaDesk 定时报告任务：{message}" if ok else message
     if action != "create":
-        return f"不支持的 AlphaDesk 定时任务动作：{action}。可用：create/list。"
+        return f"不支持的 AlphaDesk 定时任务动作：{action}。可用：create/list/delete。"
     item = _create_schedule(options)
     ready_note = "APScheduler 已启动。" if item.get("scheduler_ready") else f"但调度器未启动：{item.get('scheduler_message')}"
     return (
         "已创建 AlphaDesk 定时报告任务："
         f"{item['id']}；每 {item['day_of_week']} "
         f"{item['hour']:02d}:{item['minute']:02d} {item['timezone']} "
-        f"采集近 {item['days']} 天数据并生成报告。{ready_note}"
+        f"采集近 {item['days']} 天数据并生成报告；日历策略：{item['calendar_policy']}。{ready_note}"
     )
 
 

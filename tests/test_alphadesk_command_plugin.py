@@ -476,5 +476,113 @@ Selected evidence:
         self.assertTrue(result.endswith("已生成 PDF 版报告，便于阅读和保存。\nMEDIA:/tmp/fallback.pdf"))
 
 
+    def test_rewrites_workday_schedule_request_before_report_intent(self) -> None:
+        result = self.plugin._pre_gateway_dispatch(
+            make_event('设置一个定时任务，每个工作日的早上发送“采集近3天数据并生成报告”的报告给我')
+        )
+
+        self.assertIsInstance(result, dict)
+        text = result["text"]
+        self.assertEqual(result["action"], "rewrite")
+        self.assertTrue(text.startswith("/alphadesk-schedule create"))
+        self.assertIn("--days 3", text)
+        self.assertIn("--hour 8", text)
+        self.assertIn("--calendar-policy china_workday", text)
+        self.assertIn("--chat-id chat-1", text)
+
+    def test_rewrites_schedule_list_and_delete_requests(self) -> None:
+        list_result = self.plugin._pre_gateway_dispatch(make_event("查看定时任务列表"))
+        delete_result = self.plugin._pre_gateway_dispatch(make_event("删除定时任务 abc123"))
+
+        self.assertEqual(list_result, {"action": "rewrite", "text": "/alphadesk-schedule list"})
+        self.assertEqual(delete_result, {"action": "rewrite", "text": "/alphadesk-schedule delete abc123"})
+
+    def test_schedule_create_list_and_delete_persist_state(self) -> None:
+        with patch.object(self.plugin, "_ensure_scheduler_started", return_value=(True, "ok")):
+            created = __import__("asyncio").run(
+                self.plugin._run_schedule(
+                    "create --days 3 --hour 8 --minute 0 --day-of-week * "
+                    "--calendar-policy china_workday --platform weixin --chat-id chat-1"
+                )
+            )
+
+            self.assertIn("已创建 AlphaDesk 定时报告任务", created)
+            state = json.loads(self.schedule_path.read_text(encoding="utf-8"))
+            schedule = state["schedules"][0]
+            self.assertEqual(schedule["days"], 3)
+            self.assertEqual(schedule["calendar_policy"], "china_workday")
+            self.assertEqual(schedule["chat_id"], "chat-1")
+
+            listed = __import__("asyncio").run(self.plugin._run_schedule("list"))
+            self.assertIn(schedule["id"], listed)
+            self.assertIn("policy=china_workday", listed)
+
+            deleted = __import__("asyncio").run(self.plugin._run_schedule(f"delete {schedule['id'][:6]}"))
+            self.assertIn(schedule["id"], deleted)
+
+        state = json.loads(self.schedule_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["schedules"][0]["status"], "deleted")
+
+    def test_scheduled_report_skips_non_china_workday(self) -> None:
+        state = {
+            "schedules": [
+                {
+                    "id": "schedskip",
+                    "status": "active",
+                    "days": 3,
+                    "query": "",
+                    "timezone": "Asia/Shanghai",
+                    "calendar_policy": "china_workday",
+                    "platform": "weixin",
+                    "chat_id": "chat-1",
+                }
+            ]
+        }
+        self.schedule_path.write_text(json.dumps(state), encoding="utf-8")
+
+        with (
+            patch.object(self.plugin, "_schedule_should_run_today", return_value=(False, "not_china_workday:2026-06-15")),
+            patch.object(self.plugin, "_run_report") as run_report,
+        ):
+            self.plugin._scheduled_report_job("schedskip")
+
+        run_report.assert_not_called()
+        outbox = json.loads(self.outbox_path.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(outbox["status"], "skipped")
+        self.assertEqual(outbox["reason"], "not_china_workday:2026-06-15")
+
+    def test_scheduled_report_runs_on_china_workday(self) -> None:
+        state = {
+            "schedules": [
+                {
+                    "id": "schedrun",
+                    "status": "active",
+                    "days": 3,
+                    "query": "",
+                    "timezone": "Asia/Shanghai",
+                    "calendar_policy": "china_workday",
+                    "platform": "weixin",
+                    "chat_id": "chat-1",
+                }
+            ]
+        }
+        self.schedule_path.write_text(json.dumps(state), encoding="utf-8")
+
+        async def fake_run_report(raw_args: str):
+            self.assertEqual(raw_args, "--days 3")
+            return "已生成 PDF 版报告。\nMEDIA:/tmp/report.pdf"
+
+        with (
+            patch.object(self.plugin, "_schedule_should_run_today", return_value=(True, "china_workday:2026-06-15")),
+            patch.object(self.plugin, "_run_report", side_effect=fake_run_report),
+        ):
+            self.plugin._scheduled_report_job("schedrun")
+
+        outbox = json.loads(self.outbox_path.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(outbox["status"], "completed")
+        self.assertEqual(outbox["calendar_reason"], "china_workday:2026-06-15")
+        self.assertIn("MEDIA:/tmp/report.pdf", outbox["result"])
+
+
 if __name__ == "__main__":
     unittest.main()
