@@ -11,13 +11,13 @@
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {
-    "@vitejs/plugin-vue": "^6.0.1",
-    "@tailwindcss/vite": "^4.1.14",
+    "@vitejs/plugin-vue": "^6.0.8",
+    "@tailwindcss/vite": "^4.3.3",
     "tailwindcss": "^4.1.14",
-    "vite": "^7.1.7",
-    "vue": "^3.5.22"
+    "vite": "^8.1.5",
+    "vue": "^3.5.40"
   },
   "devDependencies": {
-    "concurrently": "^9.2.1"
+    "concurrently": "^10.0.3"
   }
 }
