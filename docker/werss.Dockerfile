@@ -1,4 +1,4 @@
-FROM ghcr.io/rachelos/we-mp-rss@sha256:53912fcb3d523d1e640adcb7066cc18123f00e9510882a7982d0991f3113845f
+FROM ghcr.io/rachelos/we-mp-rss@sha256:af771f21b3f7958a5dea16911fba050a6d7b92eac2fb2499c467c1b11f07ef34
 
 COPY docker/patch_werss_runtime.py /tmp/patch_werss_runtime.py
 COPY docker/sync_werss_admin.py /app/sync_werss_admin.py
